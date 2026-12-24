@@ -178,8 +178,8 @@ ceiling), rolls back the stored object if the job insert fails, and marks the ro
 ## Worker Pipeline
 
 Per `doc.extract` job: mark `processing` → fetch a fresh 60s signed URL →
-download the PDF → `progress 25%` → send to `gemini-3.6-flash` (structured JSON,
-temperature 0) → `progress 50%` → persist `result_json` + `100%` → enqueue webhook
+download the PDF → `progress 25%` → send to `gemini-3.6-flash` (structured JSON)
+→ `progress 50%` → persist `result_json` + `100%` → enqueue webhook
 deliveries. Progress is written to **both** Redis (`job.updateProgress`) and
 Postgres, so `GET /api/jobs/:id` reflects it in real time. Failures re-throw so
 the queue's backoff policy applies; the process-level `failed` listener handles

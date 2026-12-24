@@ -503,7 +503,7 @@ export default function Home() {
               setToken(e.target.value);
               setIsDemoSession(false);
             }}
-            placeholder="Paste a Supabase JWT (Project Settings → API)"
+            placeholder="Paste a signed-in user's access token"
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
             autoComplete="off"
             spellCheck={false}
@@ -521,7 +521,8 @@ export default function Home() {
           )}
         </div>
         <p className="mt-2 text-xs text-slate-500">
-          Stored locally in your browser. Authenticates uploads and live status checks.
+          Stored locally in your browser. Authenticates uploads and live status checks. Never paste an
+          API key from the Supabase dashboard here.
         </p>
       </section>
 

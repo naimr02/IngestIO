@@ -86,10 +86,10 @@ export async function extractStructuredJsonFromPdf(
   }
 
   const res = await fetch(
-    `${GEMINI_BASE_URL}/models/${GEMINI_MODEL_NAME}:generateContent?key=${apiKey}`,
+    `${GEMINI_BASE_URL}/models/${GEMINI_MODEL_NAME}:generateContent`,
     {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         contents: [
           {
@@ -100,10 +100,9 @@ export async function extractStructuredJsonFromPdf(
             ],
           },
         ],
-        generationConfig: {
-          responseMimeType: 'application/json',
-          temperature: 0,
-        },
+        // No sampling parameters: Gemini 3.6+ ignores temperature/topP/topK and
+        // will reject them with a 400 in a future release.
+        generationConfig: { responseMimeType: 'application/json' },
       }),
       signal: AbortSignal.timeout(120_000),
     },
