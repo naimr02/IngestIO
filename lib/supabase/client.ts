@@ -5,12 +5,11 @@ let client: SupabaseClient | undefined;
 /**
  * Browser-side Supabase client (anon key only — safe to ship to the client).
  *
- * Used by the dashboard's "Use demo key" flow to create an anonymous session
- * (`auth.signInAnonymously`) whose access token then authenticates the upload
- * and status API routes.
+ * Used by the page's "Try as guest" button to create an anonymous session
+ * (`auth.signInAnonymously`) whose access token then authenticates the API routes.
  *
  * Returns null when the public env vars aren't configured (e.g. local builds
- * without a `.env` file), so callers can hide the demo entry point.
+ * without a `.env` file), so callers can say that sign-in is unavailable.
  */
 export function getBrowserSupabase(): SupabaseClient | null {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;

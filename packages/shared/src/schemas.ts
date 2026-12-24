@@ -1,6 +1,7 @@
 /** Zod schemas for data that crosses a trust boundary: HTTP, Redis and Gemini. */
 
 import * as z from 'zod';
+import { GEMINI_KEY_PATTERN } from './limits';
 
 /** PK of a `jobs` row. */
 export const jobIdSchema = z.uuid();
@@ -23,14 +24,8 @@ export const extractJobDataSchema = z.object({
 });
 export type ExtractJobData = z.infer<typeof extractJobDataSchema>;
 
-/**
- * A Gemini API key. Only the character set and length are checked: AI Studio
- * issues more than one key format, and Google decides whether a key is valid.
- */
-export const geminiApiKeySchema = z
-  .string()
-  .trim()
-  .regex(/^[A-Za-z0-9._-]{20,256}$/);
+/** A Gemini API key. */
+export const geminiApiKeySchema = z.string().trim().regex(GEMINI_KEY_PATTERN);
 
 /** Shape Gemini must return. Values stay strings so amounts keep their format. */
 export const extractionResultSchema = z.object({

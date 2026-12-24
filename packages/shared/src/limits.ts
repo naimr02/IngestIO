@@ -11,3 +11,10 @@ export const FILE_TOO_LARGE_MESSAGE = `File exceeds the ${MAX_UPLOAD_MB} MB limi
 
 /** Request header carrying the user's own Gemini API key. */
 export const GEMINI_KEY_HEADER = 'x-gemini-api-key';
+
+/**
+ * Only the character set and length: AI Studio issues more than one key format,
+ * and Google decides whether a key is valid. Kept out of `schemas.ts` so the
+ * browser can check a key without loading Zod.
+ */
+export const GEMINI_KEY_PATTERN = /^[A-Za-z0-9._-]{20,256}$/;

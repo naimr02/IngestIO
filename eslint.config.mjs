@@ -9,5 +9,12 @@ export default defineConfig([
     // The Next.js app is a workspace, not the repo root.
     settings: { next: { rootDir: 'apps/web/' } },
   },
-  globalIgnores(['**/.next/**', '**/dist/**', '**/coverage/**', '**/next-env.d.ts']),
+  globalIgnores([
+    '**/.next/**',
+    '**/dist/**',
+    '**/coverage/**',
+    '**/next-env.d.ts',
+    'playwright-report/**',
+    'test-results/**',
+  ]),
 ]);

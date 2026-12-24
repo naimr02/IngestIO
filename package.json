@@ -13,12 +13,15 @@
     "start:worker": "npm run start --workspace @ingestio/worker",
     "build": "npm run build --workspace @ingestio/web && npm run build --workspace @ingestio/worker",
     "lint": "eslint . --max-warnings 0",
-    "typecheck": "tsc --noEmit && npm run typecheck --workspaces --if-present",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p e2e && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:e2e": "playwright test",
     "db:migrate": "supabase db push"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@playwright/test": "^1.66.1",
     "@types/node": "^24.19.5",
     "eslint": "^9.39.5",
     "eslint-config-next": "^16.5.3",

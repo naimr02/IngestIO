@@ -16,6 +16,8 @@ out/
 # tests
 coverage/
 .vitest/
+playwright-report/
+test-results/
 
 # supabase local dev
 supabase/.temp/
