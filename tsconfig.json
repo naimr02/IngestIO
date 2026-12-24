@@ -4,5 +4,5 @@
     "lib": ["ES2022"],
     "types": ["node"]
   },
-  "include": ["lib", "workers", "tests", "packages/shared/src", "vitest.config.ts"]
+  "include": ["lib", "workers", "tests", "packages/shared/src", "vitest.config.mts"]
 }

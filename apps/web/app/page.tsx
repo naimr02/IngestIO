@@ -1,15 +1,16 @@
 'use client';
 
+import Image from 'next/image';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBrowserSupabase } from '@ingestio/lib/supabase/client';
 import type {
+  JobRow,
   JobStatus,
   JobStatusResponse,
   UploadJobResponse,
 } from '@ingestio/shared';
 
 const POLL_INTERVAL_MS = 2000;
-const TOKEN_STORAGE_KEY = 'ingestio.access-token';
 const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024;
 const NOTICE_DURATION_MS = 4500;
 
@@ -74,17 +75,16 @@ function truncateJobId(jobId: string | undefined): string {
 export default function Home() {
   const supabase = getBrowserSupabase();
 
-  const [token, setToken] = useState<string>(() => {
-    if (typeof window === 'undefined') return '';
-    const stored = window.localStorage.getItem(TOKEN_STORAGE_KEY);
-    if (stored) return stored;
-    return '';
-  });
+  const [token, setToken] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [job, setJob] = useState<JobStatusResponse | null>(null);
-  const [jobId, setJobId] = useState<string | null>(null);
+  // Resume an unfinished job after a reload. Never rendered, so reading
+  // localStorage here can't cause a hydration mismatch.
+  const [jobId, setJobId] = useState<string | null>(() =>
+    typeof window === 'undefined' ? null : window.localStorage.getItem(ACTIVE_JOB_STORAGE_KEY),
+  );
   const [error, setError] = useState<string | null>(null);
   const [isDemoSigningIn, setIsDemoSigningIn] = useState(false);
   const [isDemoSession, setIsDemoSession] = useState(false);
@@ -139,8 +139,6 @@ export default function Home() {
         setIsDemoSession(!!session.user?.app_metadata?.is_guest);
       }
     });
-    // Keep token in sync with localStorage
-    window.localStorage.setItem(TOKEN_STORAGE_KEY, token);
   }, [supabase]);
 
   useEffect(() => {
@@ -149,29 +147,13 @@ export default function Home() {
     };
   }, []);
 
-  // === 3. Active Job Recovery (localStorage) ===
-  useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const savedJobId = window.localStorage.getItem(ACTIVE_JOB_STORAGE_KEY);
-    if (!savedJobId) return;
-    if (jobId !== savedJobId) {
-      setJobId(savedJobId);
-    }
-    if (job && TERMINAL_STATUSES.has(job.status)) {
-      window.localStorage.removeItem(ACTIVE_JOB_STORAGE_KEY);
-    }
-  }, [jobId, job?.status]);
-
   // Poll the live job status every 2s until it reaches a terminal state.
   // On mount, if localStorage has an active_job_id and the job is pending/processing,
   // the polling will automatically resume via the jobId dependency.
   useEffect(() => {
     if (!jobId || !token) return;
     let cancelled = false;
-    let timer: ReturnType<typeof setInterval> | undefined;
-    const stop = () => {
-      if (timer) clearInterval(timer);
-    };
+    const stop = () => clearInterval(timer);
     const poll = async () => {
       try {
         const res = await fetch(`/api/jobs/${jobId}`, {
@@ -204,8 +186,8 @@ export default function Home() {
         // Transient network error — keep polling, the next tick retries.
       }
     };
+    const timer = setInterval(poll, POLL_INTERVAL_MS);
     void poll();
-    timer = setInterval(poll, POLL_INTERVAL_MS);
     return () => {
       cancelled = true;
       stop();
@@ -227,15 +209,15 @@ export default function Home() {
         }
         if (data) {
           setRecentJobs(
-            data.map((j: any) => ({
-              job_id: j.id || j.job_id || '',
-              status: (j.status || 'pending') as JobStatus,
-              progress: j.progress ?? 0,
-              result: j.result_json ?? null,
-              created_at: j.created_at || new Date().toISOString(),
-              updated_at: j.updated_at || new Date().toISOString(),
-              error: j.error || null,
-            })) as JobStatusResponse[],
+            data.map((row: JobRow) => ({
+              job_id: row.id,
+              status: row.status,
+              progress: row.progress,
+              result: row.result_json,
+              error: row.error,
+              created_at: row.created_at,
+              updated_at: row.updated_at,
+            })),
           );
         }
       });
@@ -323,11 +305,12 @@ export default function Home() {
       {/* === 1. Header, Explanation & Project Links === */}
       <header className="flex items-center gap-3">
         <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-800 border border-slate-700">
-          <img
+          <Image
             src="/assets/ingestio-logo.png"
             alt="IngestIO"
+            width={40}
+            height={40}
             className="h-full w-full object-contain"
-            style={{ maxWidth: '100%' }}
           />
         </div>
         <div className="flex-1 flex flex-col gap-1">
@@ -400,7 +383,7 @@ export default function Home() {
                   <line x1="1" y1="15" x2="4" y2="15" />
                 </svg>
               </div>
-              <strong>Step 2:</strong> Asynchronous BullMQ worker extracts structured JSON using gemini-3.6-flash.
+              <strong>Step 2:</strong> Asynchronous BullMQ worker extracts structured JSON using gemini-3.8-flash.
             </div>
             <div>
               <div className="w-8 h-8 rounded-lg bg-blue-500/10 border border-blue-500/20 text-blue-400 flex items-center justify-center mb-2">
@@ -410,7 +393,7 @@ export default function Home() {
                   <polyline points="2 12 12 17 22 12" />
                 </svg>
               </div>
-              <strong>Step 3:</strong> View live progress and receive real-time extracted JSON or HMAC-signed webhooks.
+              <strong>Step 3:</strong> View live progress and get the extracted JSON.
             </div>
           </div>
         </details>

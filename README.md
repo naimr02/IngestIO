@@ -1,13 +1,12 @@
 <div align="center">
-  <img src="assets/ingestio-logo.png" alt="IngestIO Logo" width="120" height="120" />
+  <img src="apps/web/public/assets/ingestio-logo.png" alt="IngestIO Logo" width="120" height="120" />
   <h1>IngestIO</h1>
 </div>
 
 **Open-source background document operations platform.** Upload a PDF, get back a
 structured JSON extraction — without blocking the request. Multi-tenant uploads
 land in Supabase Storage, AI extraction runs on BullMQ workers backed by Upstash
-Redis, job metadata lives in Supabase Postgres, and webhooks notify external
-services the moment a job completes.
+Redis, and job metadata lives in Supabase Postgres.
 
 The entire stack runs on **free tiers** (no credit card required): Supabase
 (Postgres + Auth + Storage), Upstash (serverless Redis), and the Google Gemini API.
@@ -23,7 +22,6 @@ The entire stack runs on **free tiers** (no credit card required): Supabase
 - [API](#api)
 - [Worker Pipeline](#worker-pipeline)
 - [Queue Pipeline](#queue-pipeline)
-- [Webhooks](#webhooks)
 - [Database](#database)
 - [Setup Guide](#setup-guide)
 - [Getting Started](#getting-started)
@@ -40,7 +38,6 @@ The entire stack runs on **free tiers** (no credit card required): Supabase
 flowchart LR
     subgraph Client
         Web["Web Client / Dashboard"]
-        Hook["External Webhook Endpoint"]
     end
 
     subgraph Next["Next.js App (Node runtime)"]
@@ -50,21 +47,18 @@ flowchart LR
 
     subgraph Redis["Upstash Redis (BullMQ)"]
         DocsQueue["ingestio.docs"]
-        WebhookQueue["ingestio.webhooks"]
-        DLQ["ingestio.docs.dlq"]
     end
 
     subgraph Worker["Node.js Worker (tsx / tsup)"]
         Extractor["doc.extract processor"]
-        Deliverer["webhook.deliver processor"]
     end
 
     subgraph AI["Google AI Studio"]
-        Gemini["gemini-3.6-flash"]
+        Gemini["gemini-3.8-flash"]
     end
 
     subgraph Supabase["Supabase"]
-        PG[("Postgres<br/>jobs · webhooks")]
+        PG[("Postgres<br/>jobs")]
         Storage[("Storage<br/>PDF objects")]
         Auth["Auth (JWT)"]
     end
@@ -82,12 +76,6 @@ flowchart LR
     Extractor -->|"PDF"| Gemini
     Gemini -->|"structured JSON"| Extractor
     Extractor -->|"progress 25/50/100 · result_json"| PG
-    Extractor -->|"enqueue webhook.deliver"| WebhookQueue
-    Extractor -.->|"attempts exhausted"| DLQ
-
-    WebhookQueue -->|"consume"| Deliverer
-    Deliverer -->|"HMAC-SHA256 signed POST"| Hook
-    Deliverer -.->|"attempts exhausted"| DLQ
 ```
 
 ## Why This Project?
@@ -101,15 +89,14 @@ visibility into progress (25% → 50% → 100%), status, and the final result �
 progress mirrored to both Redis and Postgres so it survives restarts.
 
 **Rate-limit resilience.** LLM APIs throttle aggressively, and a naive retry loop
-makes it worse. Every failure is classified: **429s back off 60s → 120s → 240s**,
-generic transient errors 2s → 4s → 8s, max 3 attempts, and jobs that exhaust
-their budget land in a dead-letter queue with full error metadata for inspection
-and replay. Corrupt queue payloads fail immediately (`UnrecoverableError`)
-instead of burning retries. No job is ever silently lost.
+makes it worse. Every failure is classified: **429s back off 60s → 120s**,
+generic transient errors 2s → 4s, max 3 attempts, and jobs that exhaust their
+budget are marked `failed`. Corrupt queue payloads fail immediately
+(`UnrecoverableError`) instead of burning retries.
 
 **Zero-cost hosting.** Every dependency has a generous free tier: Supabase
 (Postgres, Auth, Storage — 500 MB database, 1 GB storage), Upstash (256 MB Redis,
-10k commands/day), and Gemini (free daily quota, including `gemini-3.6-flash`).
+10k commands/day), and Gemini (free quota on [some models](https://ai.google.dev/gemini-api/docs/pricing)).
 Deploy the Next.js app on Vercel's Hobby plan and run the worker as a single
 container on any free-tier host (Railway, Render, Fly.io) — a fully functional
 production topology for $0/month.
@@ -120,14 +107,10 @@ production topology for $0/month.
   queries to the verified `user.id`.
 - **202-async upload API** — validates PDF magic bytes, caps file size (20 MB),
   rolls back storage on failure, never leaves a job stuck in `pending`.
-- **Structured extraction** — `gemini-3.6-flash` (configurable via `GEMINI_MODEL`) with `responseMimeType: json`
+- **Structured extraction** — `gemini-3.8-flash` (configurable via `GEMINI_MODEL`) with `responseMimeType: json`
   and a strict-JSON prompt; tolerant of markdown-fenced model output.
 - **429-aware exponential backoff** — custom BullMQ `backoffStrategy` inspects the
   error class (3 attempts max).
-- **Dead-letter queue** — exhausted jobs move to `ingestio.docs.dlq` with
-  `error`, `attemptsMade`, and `failedAt` for replay tooling.
-- **Signed webhooks** — HMAC-SHA256 signatures in `X-IngestIO-Signature`, with a
-  constant-time verifier for the receiving side.
 - **Idempotent enqueues** — BullMQ `jobId = ingestio-<row-id>` makes re-submissions
   no-ops.
 - **Runtime payload validation** — queue payloads are validated before enqueue
@@ -142,21 +125,20 @@ production topology for $0/month.
 │   │   └── app/api/jobs/
 │   │       ├── upload/route.ts     POST: store PDF → insert job → enqueue → 202
 │   │       └── [id]/route.ts       GET: live status + progress
-│   └── worker/               Worker bootstrap (doc + webhook workers, DLQ listener)
+│   └── worker/               Worker bootstrap (health server, failure listener)
 ├── packages/
 │   └── shared/               Shared domain + queue types + runtime payload validators
 ├── workers/
-│   └── docWorker.ts          Extraction worker: download → Gemini → persist → notify
+│   └── docWorker.ts          Extraction worker: download → Gemini → persist
 ├── lib/
-│   ├── queue/docQueue.ts     BullMQ queues, 429-aware backoff strategy, DLQ
+│   ├── queue/docQueue.ts     BullMQ queue, 429-aware backoff strategy
 │   ├── gemini/client.ts      Gemini REST client (structured JSON extraction)
-│   ├── webhooks/dispatcher.ts HMAC signing + payload building + delivery + enqueue
 │   ├── supabase/admin.ts     Service-role client + storage bucket helper
 │   └── api/auth.ts           Bearer-token auth helpers for API routes
-├── tests/                    Vitest suites (HMAC signatures, queue payload validation)
+├── tests/                    Vitest suites (Gemini client, queue payload validation)
 ├── supabase/
 │   └── migrations/
-│       └── 001_init.sql      jobs + webhooks schema (RLS enabled)
+│       └── 001_init.sql      Initial schema (RLS enabled)
 ├── .env.example              Zero-cost service keys (Supabase, Upstash, Gemini)
 └── package.json              npm workspaces monorepo root
 ```
@@ -178,41 +160,32 @@ ceiling), rolls back the stored object if the job insert fails, and marks the ro
 ## Worker Pipeline
 
 Per `doc.extract` job: mark `processing` → fetch a fresh 60s signed URL →
-download the PDF → `progress 25%` → send to `gemini-3.6-flash` (structured JSON)
-→ `progress 50%` → persist `result_json` + `100%` → enqueue webhook
-deliveries. Progress is written to **both** Redis (`job.updateProgress`) and
-Postgres, so `GET /api/jobs/:id` reflects it in real time. Failures re-throw so
-the queue's backoff policy applies; the process-level `failed` listener handles
-final-attempt bookkeeping and DLQ routing.
+download the PDF → `progress 25%` → send to `gemini-3.8-flash` (structured JSON)
+→ `progress 50%` → persist `result_json` + `100%`. Progress is written to
+**both** Redis (`job.updateProgress`) and Postgres, so `GET /api/jobs/:id` reflects it in real time. Failures re-throw so
+the queue's backoff policy applies; the process-level `failed` listener marks
+the row `failed` after the final attempt.
 
 ## Queue Pipeline
 
-- **Primary queue** `ingestio.docs` — job `doc.extract`.
-- **Webhook queue** `ingestio.webhooks` — job `webhook.deliver`, enqueued on job
-  completion/failure, with its own retry budget (3 attempts).
-- **Dead-letter queue** `ingestio.docs.dlq` — nothing auto-retries from here;
-  entries carry the original payload plus error metadata for inspection/replay.
+One queue, `ingestio.docs`, carrying `doc.extract` jobs.
 
 ### Retry & Backoff
 
 Exponential backoff, max **3 attempts**, via a custom `backoffStrategy` (BullMQ's
 built-in strategies can't inspect the error, so 429s get their own schedule):
 
-| Failure type          | Delays between attempts | Give up after |
-| --------------------- | ----------------------- | ------------- |
-| Generic (5xx, network)| 2s → 4s → 8s            | ~14s          |
-| Rate-limited (429)    | 60s → 120s → 240s       | ~7 min        |
+| Failure type          | Delays between attempts | Total wait |
+| --------------------- | ----------------------- | ---------- |
+| Generic (5xx, network)| 2s → 4s                 | ~6s        |
+| Rate-limited (429)    | 60s → 120s              | ~3 min     |
 
 ### Failure Routing
 
 BullMQ emits `failed` after every failed attempt; the worker only acts on the
-final one (`attemptsMade >= opts.attempts` or an unrecoverable error):
-
-1. Mark the `jobs` row `failed` with the error message (extraction only — a
-   failed webhook delivery must not flip a completed job).
-2. Add the payload + failure metadata to `ingestio.docs.dlq`.
-3. `removeOnComplete` / `removeOnFail` cap retained job history so the free
-   Upstash tier doesn't fill up.
+final one (`attemptsMade >= opts.attempts` or an unrecoverable error), when it
+marks the `jobs` row `failed` with the error message. `removeOnComplete` /
+`removeOnFail` cap retained job history so the free Upstash tier doesn't fill up.
 
 ### Idempotency
 
@@ -220,29 +193,13 @@ The BullMQ `jobId` is derived from the `jobs` row PK (`ingestio-<id>`; hyphen, s
 BullMQ forbids colons in custom jobIds), so
 re-enqueuing the same document is a no-op.
 
-## Webhooks
-
-- `signPayload` — HMAC-SHA256 of `` `${timestamp}.${body}` `` using the endpoint's
-  `secret_key`.
-- `dispatchWebhook` — POSTs the payload signed over `timestamp.body`, with the
-  signature in `X-IngestIO-Signature`, the dispatch time (epoch ms) in
-  `X-IngestIO-Timestamp`, and the event in `X-IngestIO-Event`; non-2xx throws so
-  the delivery queue retries.
-- `verifyWebhookSignature` (`lib/webhooks/verifier.ts`) — constant-time check for
-  the receiving side that also rejects timestamps outside a 5-minute freshness
-  window (replay protection).
-- `enqueueWebhookDeliveries` — loads the user's endpoints subscribed to an event
-  and enqueues one `webhook.deliver` per target.
-
 ## Database
 
 - **`jobs`** — `id`, `user_id` (FK → `auth.users`, cascade delete), `status`
   (`pending | processing | completed | failed`), `payload_url` (storage object
   path), `progress` (0–100), `result_json` (jsonb), `error`, timestamps. Indexed
   on `user_id` and `(status, created_at desc)`.
-- **`webhooks`** — `id`, `user_id`, `target_url`, `secret_key`, `event_type`
-  (`job.completed | job.failed`), timestamps, unique on
-  `(user_id, event_type, target_url)`.
+- **`webhooks`** — unused; a later migration drops it.
 - **RLS** enabled on both tables (`auth.uid() = user_id`). The worker and API
   routes write via the service-role key, which bypasses RLS; the `anon` role gets
   no grants.
@@ -291,13 +248,16 @@ All three services have free tiers — no credit card required.
 1. Go to [aistudio.google.com](https://aistudio.google.com) → sign in → **Get
    API key**.
 2. Choose a Google Cloud project (or create one) → **Create API key**.
-3. Copy it to `GEMINI_API_KEY`. The free tier includes `gemini-3.6-flash` with a
-   generous daily request quota — enough for hundreds of extractions per day.
+3. Copy it to `GEMINI_API_KEY`. Check Google's
+   [pricing page](https://ai.google.dev/gemini-api/docs/pricing) for which models
+   have a free tier.
 4. Optional: set `GEMINI_MODEL` to pin a different model (e.g.
-   `models/gemini-3.6-flash` is also accepted — a leading `models/` prefix is
-   stripped automatically). Defaults to `gemini-3.6-flash`.
+   `models/gemini-3.8-flash` is also accepted — a leading `models/` prefix is
+   stripped automatically). Defaults to `gemini-3.8-flash`.
 
 ## Getting Started
+
+Requires Node 22.18 or newer (`.nvmrc` pins 24).
 
 ```bash
 npm install
@@ -332,21 +292,16 @@ npm test                 # run all suites
 npm run test:watch       # watch mode
 ```
 
-Covered: HMAC signature generation over `${timestamp}.${body}` (RFC 4231 key
-material + fixed known vectors), replay protection (stale, future, and
-malformed timestamps rejected; freshness window respected), signature
-verification (tampered body, wrong secret, missing/different-length
-signatures), webhook header contracts (`X-IngestIO-Signature`,
-`X-IngestIO-Timestamp`, `X-IngestIO-Event`), webhook payload construction, and
-queue payload validation for both `ExtractJobData` and `WebhookDeliveryData`. A
-live BullMQ round-trip runs when `TEST_REDIS_URL` is set (e.g. a local Redis or
-a throwaway Upstash database):
+Covered: the Gemini request and error handling, and `ExtractJobData` payload
+validation. A live BullMQ round-trip runs when `TEST_REDIS_URL` is set:
 
 ```bash
-TEST_REDIS_URL=rediss://default:...@... npm test
+docker compose up -d
+TEST_REDIS_URL=redis://localhost:6379 npm test
 ```
 
-Typecheck the whole monorepo (root + all workspaces) with `npm run typecheck`.
+Lint with `npm run lint`, and typecheck the root and all workspaces with
+`npm run typecheck`.
 
 ## Security
 
@@ -356,9 +311,6 @@ Typecheck the whole monorepo (root + all workspaces) with `npm run typecheck`.
 - **RLS on every table** — users can only read/write their own rows; the
   service-role key is used exclusively server-side and never shipped to the
   browser.
-- **Signed webhooks** — payloads are HMAC-SHA256 signed with per-endpoint
-  secrets over `${timestamp}.${body}`; recipients verify with constant-time
-  comparison and reject timestamps older than 5 minutes (replay protection).
 - **Upload rate limiting** — a sliding-window limiter (5 req/min per user/IP)
   backed by Upstash Redis returns `429` with `X-RateLimit-*` headers.
 - **Strict HTTP headers** — `X-Frame-Options: DENY`, `X-Content-Type-Options:
@@ -374,16 +326,15 @@ Typecheck the whole monorepo (root + all workspaces) with `npm run typecheck`.
 ## Roadmap
 
 - Upload UI + dashboard with live progress (Supabase Realtime on `jobs`)
-- DLQ replay UI and manual re-enqueue
 - `supabase gen types typescript` for typed DB clients
 - Gemini Files API for documents over 20 MB
 - Storage cleanup job for orphaned payloads
 
 ## Contributing
 
-Contributions are welcome. Before opening a PR: `npm run typecheck` and
-`npm test`. Keep changes focused, document new environment variables in
-`.env.example`, and add tests for anything touching signatures or queue payloads.
+Contributions are welcome. Before opening a PR: `npm run lint`,
+`npm run typecheck` and `npm test`. Keep changes focused, document new
+environment variables in `.env.example`, and add tests for anything touching queue payloads.
 
 ## License
 

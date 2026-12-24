@@ -9,9 +9,6 @@
 export const JOB_STATUSES = ['pending', 'processing', 'completed', 'failed'] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
 
-export const WEBHOOK_EVENT_TYPES = ['job.completed', 'job.failed'] as const;
-export type WebhookEventType = (typeof WEBHOOK_EVENT_TYPES)[number];
-
 /** Row shape of `public.jobs`. */
 export interface JobRow {
   id: string;
@@ -23,20 +20,8 @@ export interface JobRow {
   progress: number;
   /** Normalized extraction output. */
   result_json: Record<string, unknown> | null;
-  /** Last failure message (drives DLQ routing + webhooks). */
+  /** Last failure message. */
   error: string | null;
-  created_at: string;
-  updated_at: string;
-}
-
-/** Row shape of `public.webhooks`. */
-export interface WebhookRow {
-  id: string;
-  user_id: string;
-  target_url: string;
-  /** HMAC signing secret (never returned to the browser). */
-  secret_key: string;
-  event_type: WebhookEventType;
   created_at: string;
   updated_at: string;
 }
@@ -52,28 +37,6 @@ export interface ExtractJobData {
   storagePath: string;
   mimeType?: string;
   fileName?: string;
-}
-
-/** Payload for a `webhook.deliver` job. */
-export interface WebhookDeliveryData {
-  webhookId: string;
-  jobId: string;
-  userId: string;
-  targetUrl: string;
-  eventType: WebhookEventType;
-  /** Used to sign the payload (HMAC-SHA256). */
-  secretKey: string;
-  payload: Record<string, unknown>;
-}
-
-/** Shape of a dead-letter entry: original job plus failure metadata. */
-export interface DeadLetterEntry {
-  originalQueue: string;
-  jobName: string;
-  data: ExtractJobData | WebhookDeliveryData;
-  error: string;
-  attemptsMade: number;
-  failedAt: string;
 }
 
 /** Response of `POST /api/jobs/upload` (HTTP 202). */

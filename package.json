@@ -2,7 +2,7 @@
   "name": "ingestio",
   "version": "0.1.0",
   "private": true,
-  "description": "Open-source background document operations platform: multi-tenant PDF uploads, AI extraction on BullMQ/Upstash Redis, metadata in Supabase Postgres, webhook notifications.",
+  "description": "Open-source background document operations platform: multi-tenant PDF uploads, AI extraction on BullMQ/Upstash Redis, metadata in Supabase Postgres.",
   "workspaces": [
     "apps/*",
     "packages/*"
@@ -12,15 +12,20 @@
     "dev:worker": "npm run dev --workspace @ingestio/worker",
     "start:worker": "npm run start --workspace @ingestio/worker",
     "build": "npm run build --workspace @ingestio/web && npm run build --workspace @ingestio/worker",
+    "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit && npm run typecheck --workspaces --if-present",
     "test": "vitest run",
     "test:watch": "vitest",
     "db:migrate": "supabase db push"
   },
   "devDependencies": {
-    "vitest": "^2.1.0"
+    "@types/node": "^24.19.5",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "^16.5.3",
+    "typescript": "~6.0.3",
+    "vitest": "^5.1.2"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.18"
   }
 }

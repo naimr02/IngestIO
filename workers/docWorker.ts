@@ -3,19 +3,17 @@
  *
  * Lifecycle for one job:
  *   processing (0%) → download PDF from Supabase Storage via fresh signed URL
- *   → 25% → Gemini structured extraction → 50% → persist result_json (100%)
- *   → enqueue webhook deliveries for `job.completed`.
+ *   → 25% → Gemini structured extraction → 50% → persist result_json (100%).
  *
  * Failures re-throw so BullMQ applies the exponential backoff strategy
  * (`backoffStrategy` in lib/queue/docQueue.ts); the process-level `failed`
- * listener handles the final-attempt bookkeeping and DLQ routing.
+ * listener marks the `jobs` row failed after the final attempt.
  */
 
 import { Worker, type Job } from 'bullmq';
 import { QUEUES, backoffStrategy, createRedisConnection } from '@ingestio/lib/queue/docQueue';
 import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
 import { sanitizeMessage } from '@ingestio/lib/sanitize';
-import { enqueueWebhookDeliveries } from '@ingestio/lib/webhooks/dispatcher';
 import { GeminiExtractionProvider } from '@ingestio/lib/extraction/gemini-provider';
 import type { ExtractionProvider } from '@ingestio/lib/extraction/provider';
 import { UnrecoverableJobError, validateExtractJobData } from '@ingestio/shared';
@@ -53,7 +51,7 @@ export function createDocWorker(
   );
 }
 
-/** Core processor: download → extract → persist → notify. */
+/** Core processor: download → extract → persist. */
 export async function processDocJob(
   job: Job<ExtractJobData>,
   supabase: SupabaseClient,
@@ -81,15 +79,6 @@ export async function processDocJob(
     .update({ status: 'completed', progress: 100, result_json: result, error: null })
     .eq('id', jobId);
   await reportProgress(job, supabase, jobId, 100);
-
-  // Notify the user's webhooks that the job completed.
-  const { data: jobRow } = await supabase.from('jobs').select('*').eq('id', jobId).single();
-  if (jobRow) {
-    const enqueued = await enqueueWebhookDeliveries(supabase, jobRow, 'job.completed');
-    if (enqueued > 0) {
-      log(`[doc.extract] enqueued ${enqueued} webhook delivery(ies) for job ${jobId}`);
-    }
-  }
 
   log(`[doc.extract] job ${jobId} (user ${userId}) completed`);
   return { ok: true };

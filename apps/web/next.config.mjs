@@ -1,7 +1,11 @@
+import { fileURLToPath } from 'node:url';
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   // @ingestio/shared ships raw TS — let Next compile it.
   transpilePackages: ['@ingestio/shared'],
+  // The app imports ../../lib, so Turbopack's root must be the repo root.
+  turbopack: { root: fileURLToPath(new URL('../..', import.meta.url)) },
   async headers() {
     return [
       {

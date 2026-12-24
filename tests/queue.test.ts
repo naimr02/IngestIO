@@ -10,9 +10,8 @@ import {
   PayloadValidationError,
   UnrecoverableJobError,
   validateExtractJobData,
-  validateWebhookDeliveryData,
 } from '@ingestio/shared';
-import type { ExtractJobData, WebhookDeliveryData } from '@ingestio/shared';
+import type { ExtractJobData } from '@ingestio/shared';
 
 const validExtract: ExtractJobData = {
   jobId: randomUUID(),
@@ -29,7 +28,8 @@ describe('ExtractJobData payload validation', () => {
   });
 
   it('accepts a minimal payload (optional fields omitted)', () => {
-    const { mimeType, fileName, ...minimal } = validExtract;
+    const { jobId, userId, bucket, storagePath } = validExtract;
+    const minimal = { jobId, userId, bucket, storagePath };
     expect(validateExtractJobData(minimal)).toEqual(minimal);
   });
 
@@ -46,49 +46,6 @@ describe('ExtractJobData payload validation', () => {
     ['blank storagePath', { ...validExtract, storagePath: '   ' }],
   ])('rejects %s', (_label, payload) => {
     expect(() => validateExtractJobData(payload)).toThrow(PayloadValidationError);
-  });
-});
-
-describe('WebhookDeliveryData payload validation', () => {
-  const valid: WebhookDeliveryData = {
-    webhookId: 'w1',
-    jobId: 'j1',
-    userId: 'u1',
-    targetUrl: 'https://example.com/hook',
-    eventType: 'job.completed',
-    secretKey: 'sk',
-    payload: { event: 'job.completed', job: { id: 'j1' } },
-  };
-
-  it('accepts a valid payload', () => {
-    expect(validateWebhookDeliveryData(valid)).toEqual(valid);
-  });
-
-  it('rejects an unknown eventType', () => {
-    expect(() =>
-      validateWebhookDeliveryData({ ...valid, eventType: 'job.updated' }),
-    ).toThrow(PayloadValidationError);
-  });
-
-  it('rejects a non-http(s) targetUrl', () => {
-    expect(() => validateWebhookDeliveryData({ ...valid, targetUrl: 'ftp://h/x' })).toThrow(
-      PayloadValidationError,
-    );
-    expect(() => validateWebhookDeliveryData({ ...valid, targetUrl: 'not-a-url' })).toThrow(
-      PayloadValidationError,
-    );
-  });
-
-  it('rejects a missing secretKey', () => {
-    expect(() => validateWebhookDeliveryData({ ...valid, secretKey: '' })).toThrow(
-      PayloadValidationError,
-    );
-  });
-
-  it('rejects a non-object payload', () => {
-    expect(() => validateWebhookDeliveryData({ ...valid, payload: 'raw' })).toThrow(
-      PayloadValidationError,
-    );
   });
 });
 
