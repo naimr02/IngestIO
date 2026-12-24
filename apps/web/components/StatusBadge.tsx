@@ -1,35 +1,53 @@
+import type { ReactNode } from 'react';
 import type { JobStatus } from '@ingestio/shared';
 
-const STYLES: Record<JobStatus, { label: string; badge: string; dot: string }> = {
+/** Each state has its own shape, so none depends on colour alone. */
+const STATES: Record<JobStatus, { label: string; color: string; glyph: ReactNode }> = {
   pending: {
     label: 'Pending',
-    badge: 'bg-amber-500/10 text-amber-300 ring-amber-500/30',
-    dot: 'bg-amber-400 motion-safe:animate-pulse',
+    color: 'text-pending',
+    glyph: <circle cx="6" cy="6" r="4.25" />,
   },
   processing: {
     label: 'Processing',
-    badge: 'bg-blue-500/10 text-blue-300 ring-blue-500/30',
-    dot: 'bg-blue-400 motion-safe:animate-pulse',
+    color: 'text-processing',
+    glyph: (
+      <>
+        <circle cx="6" cy="6" r="4.25" />
+        <path
+          d="M6 1.75a4.25 4.25 0 0 1 0 8.5Z"
+          fill="currentColor"
+          className="origin-center motion-safe:animate-[spin_2s_linear_infinite]"
+        />
+      </>
+    ),
   },
   completed: {
     label: 'Completed',
-    badge: 'bg-emerald-500/10 text-emerald-300 ring-emerald-500/30',
-    dot: 'bg-emerald-400',
+    color: 'text-completed',
+    glyph: <path d="m1.75 6.5 2.75 2.75 5.75-6.5" />,
   },
   failed: {
     label: 'Failed',
-    badge: 'bg-red-500/10 text-red-300 ring-red-500/30',
-    dot: 'bg-red-400',
+    color: 'text-failed',
+    glyph: <path d="m2.25 2.25 7.5 7.5m0-7.5-7.5 7.5" />,
   },
 };
 
 export function StatusBadge({ status }: { status: JobStatus }) {
-  const { label, badge, dot } = STYLES[status];
+  const { label, color, glyph } = STATES[status];
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ${badge}`}
-    >
-      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+    <span className={`inline-flex items-center gap-1.5 text-sm font-medium ${color}`}>
+      <svg
+        viewBox="0 0 12 12"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.75"
+        aria-hidden="true"
+        className="size-3 shrink-0"
+      >
+        {glyph}
+      </svg>
       {label}
     </span>
   );

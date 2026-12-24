@@ -6,7 +6,7 @@ export function ErrorMessage({ id, children }: { id?: string; children: ReactNod
     <div
       id={id}
       role="alert"
-      className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-300"
+      className="rounded-sm border border-failed/50 bg-failed/8 px-3 py-2 text-sm wrap-anywhere text-failed"
     >
       {children}
     </div>

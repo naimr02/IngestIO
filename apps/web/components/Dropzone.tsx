@@ -34,7 +34,16 @@ export function Dropzone({ file, onChange }: DropzoneProps) {
   };
 
   return (
-    <div className="grid gap-3">
+    <div className="grid gap-2">
+      <div className="flex min-h-6 items-center justify-between gap-3">
+        <h2 className="text-sm font-semibold">Document</h2>
+        {file && (
+          <button type="button" onClick={() => onChange(null)} className="text-action">
+            Remove file
+          </button>
+        )}
+      </div>
+
       {/* The label opens the file picker, and the hidden input takes keyboard focus. */}
       <label
         onDragOver={(event) => {
@@ -47,10 +56,12 @@ export function Dropzone({ file, onChange }: DropzoneProps) {
           setIsDragging(false);
           select(event.dataTransfer.files[0]);
         }}
-        className={`relative flex cursor-pointer flex-col items-center gap-3 rounded-2xl border-2 border-dashed p-6 text-center transition-colors has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-cyan-400 sm:p-10 ${
+        className={`relative flex min-h-28 cursor-pointer flex-col justify-end border p-3 pr-10 has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-focus ${
           isDragging
-            ? 'border-cyan-400 bg-cyan-500/10'
-            : 'border-slate-700 bg-slate-900/60 hover:border-slate-500'
+            ? 'border-focus bg-focus/8 text-focus'
+            : file
+              ? 'border-fg bg-surface text-fg'
+              : 'border-edge bg-sunken text-edge hover:border-fg hover:text-fg'
         }`}
       >
         <input
@@ -63,36 +74,31 @@ export function Dropzone({ file, onChange }: DropzoneProps) {
             event.target.value = ''; // so picking the same file again still fires
           }}
         />
-        <span
+        {/* A folded corner, as in the logo. It takes the label's text colour. */}
+        <svg
+          viewBox="0 0 28 28"
           aria-hidden="true"
-          className="flex h-12 w-12 items-center justify-center rounded-xl bg-slate-800 text-2xl"
+          className="absolute -top-px -right-px size-7 overflow-visible fill-surface"
         >
-          📄
-        </span>
+          <path d="M0-1h29v29h-1L0 0Z" />
+          <path d="M.5.5v27h27Z" stroke="currentColor" />
+        </svg>
         {file ? (
-          <span className="max-w-full">
-            <span className="block font-medium break-all text-slate-100">{file.name}</span>
-            <span className="block text-sm text-slate-400">{formatBytes(file.size)}</span>
-          </span>
+          <>
+            <span className="font-mono text-sm font-medium break-all text-fg">{file.name}</span>
+            <span className="text-sm text-soft">{formatBytes(file.size)}</span>
+          </>
         ) : (
-          <span>
-            <span className="block font-medium text-slate-200">
-              Drag & drop a PDF here, or <span className="text-cyan-400">browse</span>
+          <>
+            <span className="text-sm font-medium text-fg">
+              Drag & drop a PDF here, or{' '}
+              <span className="underline underline-offset-2">browse</span>
             </span>
-            <span className="block text-sm text-slate-400">Up to {MAX_UPLOAD_MB} MB</span>
-          </span>
+            <span className="text-sm text-soft">Up to {MAX_UPLOAD_MB} MB</span>
+          </>
         )}
       </label>
 
-      {file && (
-        <button
-          type="button"
-          onClick={() => onChange(null)}
-          className="justify-self-center text-xs text-slate-400 hover:text-red-300 hover:underline"
-        >
-          Remove file
-        </button>
-      )}
       {error && <ErrorMessage>{error}</ErrorMessage>}
     </div>
   );

@@ -7,29 +7,25 @@ export function SessionPanel({ session }: { session: SessionState }) {
 
   return (
     <div className="grid gap-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <h2 className="text-sm font-medium text-slate-300">Session</h2>
-        <p role="status" className="text-sm text-slate-400">
+      <div className="flex flex-wrap items-center justify-between gap-x-3">
+        <h2 className="text-sm font-semibold">Session</h2>
+        <p role="status" className="text-sm text-soft">
           {status === 'loading' && 'Checking for a session…'}
-          {status === 'signed-in' && (
-            <span className="text-emerald-300">
-              {isGuest ? 'Guest session active' : 'Signed in'}
-            </span>
-          )}
+          {status === 'signed-in' && (isGuest ? 'Guest session active' : 'Signed in')}
         </p>
       </div>
 
       {status === 'signed-out' && (
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-3">
           <button
             type="button"
             onClick={signInAsGuest}
             disabled={isSigningIn}
-            className="rounded-lg border border-slate-600 px-4 py-2 text-sm text-slate-200 hover:border-cyan-500 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
+            className="btn shrink-0"
           >
             {isSigningIn ? 'Signing in…' : 'Try as guest'}
           </button>
-          <p className="text-xs text-slate-400">
+          <p className="text-xs text-soft">
             No account needed. Your jobs stay tied to this browser.
           </p>
         </div>

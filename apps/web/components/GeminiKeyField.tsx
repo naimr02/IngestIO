@@ -21,8 +21,8 @@ export function GeminiKeyField({ value, onChange }: GeminiKeyFieldProps) {
 
   return (
     <div>
-      <div className="mb-2 flex items-center justify-between gap-3">
-        <label htmlFor="gemini-key" className="text-sm font-medium text-slate-300">
+      <div className="mb-1.5 flex min-h-6 items-center justify-between gap-3">
+        <label htmlFor="gemini-key" className="text-sm font-semibold">
           Gemini API key
         </label>
         {value && (
@@ -32,7 +32,7 @@ export function GeminiKeyField({ value, onChange }: GeminiKeyFieldProps) {
               onChange('');
               setHasLeftField(false);
             }}
-            className="text-xs text-slate-400 hover:text-red-300 hover:underline"
+            className="text-action"
           >
             Clear key
           </button>
@@ -49,21 +49,21 @@ export function GeminiKeyField({ value, onChange }: GeminiKeyFieldProps) {
         spellCheck={false}
         aria-invalid={isInvalid}
         aria-describedby={isInvalid ? 'gemini-key-error gemini-key-help' : 'gemini-key-help'}
-        className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-cyan-500 focus:outline-none aria-invalid:border-red-500"
+        className="h-10 w-full rounded-sm border border-edge bg-surface px-3 font-mono text-sm placeholder:font-sans placeholder:text-soft hover:border-fg aria-invalid:border-failed"
       />
       {isInvalid && (
-        <p id="gemini-key-error" role="alert" className="mt-2 text-sm text-red-300">
+        <p id="gemini-key-error" role="alert" className="mt-2 text-sm text-failed">
           That doesn’t look like a Gemini API key. Check that you copied all of it.
         </p>
       )}
-      <div id="gemini-key-help" className="mt-2 grid gap-1 text-xs text-slate-400">
+      <div id="gemini-key-help" className="mt-2 grid gap-1.5 text-xs leading-relaxed text-soft">
         <p>
           Create one in{' '}
           <a
             href="https://aistudio.google.com/api-keys"
             target="_blank"
             rel="noopener noreferrer"
-            className="text-cyan-400 underline"
+            className="font-medium text-fg underline underline-offset-2"
           >
             Google AI Studio
           </a>

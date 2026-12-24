@@ -1,1 +1,83 @@
 @import 'tailwindcss';
+
+/* The font variables are set on <html> by next/font, in layout.tsx. */
+@theme inline {
+  --font-sans: var(--font-atkinson), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-atkinson-mono), ui-monospace, monospace;
+}
+
+/* Colour is reserved for job state and focus. Everything else is ink on paper. */
+@theme {
+  --color-surface: #ffffff;
+  --color-sunken: #f1f3f2;
+  --color-fg: #11151c;
+  --color-soft: #545c66;
+  --color-rule: #d3d8d6;
+  --color-edge: #7f8890;
+
+  --color-focus: #1d4ed8;
+  --color-pending: #8a5a00;
+  --color-processing: #1d4ed8;
+  --color-completed: #17693f;
+  --color-failed: #b3261e;
+}
+
+/* The output pane: the same tokens, for a dark surface. */
+.on-ink {
+  --color-surface: #11151c;
+  --color-sunken: #1b212b;
+  --color-fg: #f1f4f2;
+  --color-soft: #a3adb7;
+  --color-rule: #2d3541;
+  --color-edge: #6b7683;
+
+  --color-focus: #8ab0ff;
+  --color-pending: #f0b944;
+  --color-processing: #8ab0ff;
+  --color-completed: #6fd39b;
+  --color-failed: #ff9a8c;
+
+  color-scheme: dark;
+  background-color: var(--color-surface);
+  color: var(--color-fg);
+}
+
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex min-h-9 cursor-pointer items-center justify-center rounded-sm border border-edge px-3 text-sm font-medium text-fg;
+    @apply hover:border-fg hover:bg-sunken disabled:cursor-not-allowed disabled:text-soft disabled:hover:border-edge;
+  }
+
+  .btn-primary {
+    @apply min-h-11 border-fg bg-fg px-4 font-semibold text-surface hover:bg-fg/85;
+    @apply disabled:border-rule disabled:bg-sunken disabled:hover:border-rule disabled:hover:bg-sunken;
+  }
+
+  /* A small action inside a heading row or a list. */
+  .text-action {
+    @apply min-h-6 cursor-pointer text-sm text-soft underline decoration-edge underline-offset-3 hover:text-fg hover:decoration-fg;
+  }
+
+  /* One line of JSON: a number in the gutter, and wrapped text that keeps its indent. */
+  .json-line {
+    @apply relative block;
+    --hang: calc(var(--indent) * 1ch + 2ch);
+    padding-left: calc(var(--gutter) + var(--hang));
+    text-indent: calc(var(--hang) * -1);
+    counter-increment: json-line;
+  }
+
+  .json-line::before {
+    @apply absolute left-0 text-right text-soft;
+    width: calc(var(--gutter) - 1.25rem);
+    text-indent: 0;
+    content: counter(json-line);
+  }
+}
