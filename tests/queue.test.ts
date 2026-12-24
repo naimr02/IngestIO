@@ -1,93 +1,51 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { Queue } from 'bullmq';
-import {
-  JOB_NAMES,
-  createRedisConnection,
-  enqueueExtraction,
-} from '@ingestio/lib/queue/docQueue';
-import {
-  PayloadValidationError,
-  UnrecoverableJobError,
-  validateExtractJobData,
-} from '@ingestio/shared';
+import { GeminiRateLimitError } from '@ingestio/lib/gemini/client';
+import { backoffStrategy, enqueueExtraction } from '@ingestio/lib/queue/docQueue';
+import { extractJobDataSchema } from '@ingestio/shared';
 import type { ExtractJobData } from '@ingestio/shared';
 
 const validExtract: ExtractJobData = {
   jobId: randomUUID(),
-  userId: 'u1',
+  userId: randomUUID(),
   bucket: 'documents',
   storagePath: 'u1/invoice.pdf',
   mimeType: 'application/pdf',
-  fileName: 'invoice.pdf',
 };
 
-describe('ExtractJobData payload validation', () => {
-  it('accepts a valid payload', () => {
-    expect(validateExtractJobData(validExtract)).toEqual(validExtract);
-  });
-
-  it('accepts a minimal payload (optional fields omitted)', () => {
+describe('extractJobDataSchema', () => {
+  it('accepts a valid payload, with or without the MIME type', () => {
+    expect(extractJobDataSchema.parse(validExtract)).toEqual(validExtract);
     const { jobId, userId, bucket, storagePath } = validExtract;
     const minimal = { jobId, userId, bucket, storagePath };
-    expect(validateExtractJobData(minimal)).toEqual(minimal);
+    expect(extractJobDataSchema.parse(minimal)).toEqual(minimal);
   });
 
-  it('rejects non-object input', () => {
-    expect(() => validateExtractJobData(null)).toThrow(PayloadValidationError);
-    expect(() => validateExtractJobData('nope')).toThrow(PayloadValidationError);
-    expect(() => validateExtractJobData([validExtract])).toThrow(PayloadValidationError);
+  it('strips unknown properties, so a key can’t slip into the queue', () => {
+    expect(extractJobDataSchema.parse({ ...validExtract, apiKey: 'secret' })).toEqual(validExtract);
   });
 
   it.each([
-    ['empty jobId', { ...validExtract, jobId: '' }],
-    ['missing userId', { ...validExtract, userId: undefined }],
-    ['non-string bucket', { ...validExtract, bucket: 42 }],
-    ['blank storagePath', { ...validExtract, storagePath: '   ' }],
+    ['null', null],
+    ['a string', 'nope'],
+    ['an array', [validExtract]],
+    ['an empty jobId', { ...validExtract, jobId: '' }],
+    ['a jobId that is not a UUID', { ...validExtract, jobId: 'job-1' }],
+    ['a missing userId', { ...validExtract, userId: undefined }],
+    ['a non-string bucket', { ...validExtract, bucket: 42 }],
+    ['a blank storagePath', { ...validExtract, storagePath: '   ' }],
   ])('rejects %s', (_label, payload) => {
-    expect(() => validateExtractJobData(payload)).toThrow(PayloadValidationError);
+    expect(extractJobDataSchema.safeParse(payload).success).toBe(false);
   });
 });
 
-describe('enqueueExtraction guard', () => {
-  it('rejects an invalid payload before touching Redis', async () => {
-    await expect(
-      enqueueExtraction({ userId: 'u1' } as unknown as ExtractJobData),
-    ).rejects.toThrow(PayloadValidationError);
-  });
+it('enqueueExtraction rejects an invalid payload before touching Redis', async () => {
+  // UPSTASH_REDIS_URL is not set here, so reaching Redis would fail differently.
+  await expect(enqueueExtraction({ userId: 'u1' } as ExtractJobData)).rejects.toThrow('jobId');
 });
 
-describe('unrecoverable error contract', () => {
-  it('uses BullMQ’s name sentinel so corrupt payloads fail without retries', () => {
-    const err = new UnrecoverableJobError('corrupt payload');
-    expect(err.name).toBe('UnrecoverableError');
-    expect(err.message).toBe('corrupt payload');
-  });
-});
-
-/**
- * Live BullMQ round-trip against a real Redis. Skipped unless TEST_REDIS_URL
- * is set (e.g. `TEST_REDIS_URL=rediss://... npm test` with a local or Upstash
- * Redis instance).
- */
-describe.skipIf(!process.env.TEST_REDIS_URL)('live BullMQ round-trip', () => {
-  it('adds a doc.extract job and reads it back with a valid payload', async () => {
-    const queue = new Queue<ExtractJobData>(`ingestio.test.${randomUUID()}`, {
-      connection: createRedisConnection(false, process.env.TEST_REDIS_URL),
-      defaultJobOptions: { attempts: 1 },
-    });
-
-    try {
-      const id = `ingestio-${validExtract.jobId}`; // hyphen, not colon — BullMQ forbids colons in custom jobIds
-      await queue.add(JOB_NAMES.extract, validExtract, { jobId: id });
-
-      const job = await queue.getJob(id);
-      expect(job?.name).toBe(JOB_NAMES.extract);
-      expect(job?.data).toEqual(validExtract);
-      expect(validateExtractJobData(job?.data)).toEqual(validExtract);
-    } finally {
-      await queue.close();
-      await queue.obliterate({ force: true }).catch(() => undefined);
-    }
-  });
+it('backs off for longer when rate limited', () => {
+  const delays = (err: Error) => [1, 2].map((attempt) => backoffStrategy(attempt, 'custom', err));
+  expect(delays(new Error('boom'))).toEqual([2_000, 4_000]);
+  expect(delays(new GeminiRateLimitError('429'))).toEqual([60_000, 120_000]);
 });

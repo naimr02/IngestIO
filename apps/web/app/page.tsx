@@ -3,15 +3,15 @@
 import Image from 'next/image';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBrowserSupabase } from '@ingestio/lib/supabase/client';
+import { FILE_TOO_LARGE_MESSAGE, GEMINI_KEY_HEADER, MAX_UPLOAD_BYTES, MAX_UPLOAD_MB } from '@ingestio/shared';
 import type {
-  JobRow,
+  JobListResponse,
   JobStatus,
   JobStatusResponse,
   UploadJobResponse,
 } from '@ingestio/shared';
 
 const POLL_INTERVAL_MS = 2000;
-const MAX_FILE_SIZE_BYTES = 20 * 1024 * 1024;
 const NOTICE_DURATION_MS = 4500;
 
 const ACTIVE_JOB_STORAGE_KEY = 'active_job_id';
@@ -76,6 +76,8 @@ export default function Home() {
   const supabase = getBrowserSupabase();
 
   const [token, setToken] = useState('');
+  // React state only: the key must never reach localStorage.
+  const [geminiKey, setGeminiKey] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -196,32 +198,21 @@ export default function Home() {
 
   // Fetch recent jobs history when authenticated
   useEffect(() => {
-    if (!supabase || !token.trim()) return;
-    supabase
-      .from('jobs')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(10)
-      .then(({ data, error }) => {
-        if (error) {
-          setError('Failed to fetch job history.');
-          return;
-        }
-        if (data) {
-          setRecentJobs(
-            data.map((row: JobRow) => ({
-              job_id: row.id,
-              status: row.status,
-              progress: row.progress,
-              result: row.result_json,
-              error: row.error,
-              created_at: row.created_at,
-              updated_at: row.updated_at,
-            })),
-          );
-        }
+    if (!token.trim()) return;
+    const controller = new AbortController();
+    fetch('/api/jobs', {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        setRecentJobs(((await res.json()) as JobListResponse).jobs);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setError('Failed to fetch job history.');
       });
-  }, [supabase, token]);
+    return () => controller.abort();
+  }, [token]);
 
   const acceptFile = useCallback((candidate: File | undefined) => {
     if (!candidate) return;
@@ -229,8 +220,8 @@ export default function Home() {
       setError('Only PDF files are supported.');
       return;
     }
-    if (candidate.size > MAX_FILE_SIZE_BYTES) {
-      setError('File exceeds the 20 MB limit.');
+    if (candidate.size > MAX_UPLOAD_BYTES) {
+      setError(FILE_TOO_LARGE_MESSAGE);
       return;
     }
     setFile(candidate);
@@ -239,7 +230,7 @@ export default function Home() {
 
   // Save active jobId to localStorage when upload starts
   const startIngestion = async () => {
-    if (!file || !token) return;
+    if (!file || !token || !geminiKey.trim()) return;
     setIsUploading(true);
     setError(null);
     try {
@@ -247,7 +238,10 @@ export default function Home() {
       form.append('file', file);
       const res = await fetch('/api/jobs/upload', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
+        headers: {
+          Authorization: `Bearer ${token}`,
+          [GEMINI_KEY_HEADER]: geminiKey.trim(),
+        },
         body: form,
       });
       const body = (await res.json().catch(() => null)) as
@@ -298,7 +292,12 @@ export default function Home() {
   };
 
   const isPolling = job !== null && !TERMINAL_STATUSES.has(job.status);
-  const canSubmit = file !== null && token.trim().length > 0 && !isUploading && !isPolling;
+  const canSubmit =
+    file !== null &&
+    token.trim().length > 0 &&
+    geminiKey.trim().length > 0 &&
+    !isUploading &&
+    !isPolling;
 
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-3xl flex-col gap-6 px-4 py-10">
@@ -400,7 +399,7 @@ export default function Home() {
       </div>
 
       {/* === 4. Recent Jobs History Dashboard === */}
-      {supabase && token.trim() && recentJobs.length > 0 && (
+      {token.trim() && recentJobs.length > 0 && (
         <section className="rounded-2xl border border-slate-800 bg-slate-900/60 p-5 mb-6">
           <h2 className="text-sm font-medium text-slate-300 mb-3">Recent Extractions</h2>
           <div className="overflow-x-auto">
@@ -507,6 +506,33 @@ export default function Home() {
           Stored locally in your browser. Authenticates uploads and live status checks. Never paste an
           API key from the Supabase dashboard here.
         </p>
+
+        <label htmlFor="gemini-key" className="mt-4 mb-2 block text-sm font-medium text-slate-300">
+          Gemini API key
+        </label>
+        <input
+          id="gemini-key"
+          type="password"
+          value={geminiKey}
+          onChange={(e) => setGeminiKey(e.target.value)}
+          placeholder="Paste your Gemini API key"
+          className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+          autoComplete="off"
+          spellCheck={false}
+        />
+        <p className="mt-2 text-xs text-slate-500">
+          Create one in{' '}
+          <a
+            href="https://aistudio.google.com/api-keys"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-cyan-400 hover:underline"
+          >
+            Google AI Studio
+          </a>
+          . Extraction uses your own quota. The key stays in this tab, is encrypted while your job is
+          queued, and is deleted when the job ends.
+        </p>
       </section>
 
       <section
@@ -569,7 +595,7 @@ export default function Home() {
               <p className="font-medium text-slate-200">
                 Drag & drop a PDF here, or <span className="text-cyan-400">browse</span>
               </p>
-              <p className="text-sm text-slate-500">Up to 20 MB · validated server-side too</p>
+              <p className="text-sm text-slate-500">Up to {MAX_UPLOAD_MB} MB · validated server-side too</p>
             </div>
           </>
         )}

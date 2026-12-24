@@ -16,17 +16,3 @@ export function getSupabaseAdmin(): SupabaseClient {
   }
   return createClient(url, key, { auth: { persistSession: false } });
 }
-
-/**
- * Idempotently ensure a private storage bucket exists (first-run convenience —
- * avoids a manual "create bucket" step in the Supabase dashboard).
- */
-export async function ensureStorageBucket(supabase: SupabaseClient, bucket: string): Promise<void> {
-  const { data } = await supabase.storage.getBucket(bucket);
-  if (data) return;
-
-  const { error } = await supabase.storage.createBucket(bucket, { public: false });
-  if (error) {
-    throw new Error(`failed to create storage bucket "${bucket}": ${error.message}`);
-  }
-}

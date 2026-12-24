@@ -3,13 +3,17 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Shared domain and queue types for IngestIO.",
+  "description": "Shared types, limits and Zod schemas for IngestIO.",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts"
   },
   "types": "src/index.ts",
   "scripts": {
     "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "typescript": "~6.0.3"

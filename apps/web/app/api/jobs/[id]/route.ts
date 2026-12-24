@@ -1,12 +1,11 @@
 import { NextResponse } from 'next/server';
-import { getRequestUser } from '@ingestio/lib/api/auth';
+import { getRequestUserId } from '@ingestio/lib/api/auth';
+import { JOB_COLUMNS, toJobStatusResponse } from '@ingestio/lib/api/jobs';
 import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
-import type { JobStatusResponse } from '@ingestio/shared';
+import { jobIdSchema } from '@ingestio/shared';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * GET /api/jobs/[id]
@@ -20,21 +19,21 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ): Promise<NextResponse> {
   const { id } = await params;
-  if (!UUID_RE.test(id)) {
+  if (!jobIdSchema.safeParse(id).success) {
     return NextResponse.json({ error: 'invalid job id' }, { status: 400 });
   }
 
   const supabase = getSupabaseAdmin();
-  const user = await getRequestUser(supabase, request.headers);
-  if (!user) {
+  const userId = await getRequestUserId(supabase, request.headers);
+  if (!userId) {
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   }
 
   const { data: job, error } = await supabase
     .from('jobs')
-    .select('id, status, progress, result_json, error, created_at, updated_at')
+    .select(JOB_COLUMNS)
     .eq('id', id)
-    .eq('user_id', user.id)
+    .eq('user_id', userId)
     .maybeSingle();
 
   if (error) {
@@ -45,14 +44,5 @@ export async function GET(
     return NextResponse.json({ error: 'not found' }, { status: 404 });
   }
 
-  const body: JobStatusResponse = {
-    job_id: job.id,
-    status: job.status,
-    progress: job.progress,
-    result: job.result_json,
-    error: job.error,
-    created_at: job.created_at,
-    updated_at: job.updated_at,
-  };
-  return NextResponse.json(body);
+  return NextResponse.json(toJobStatusResponse(job));
 }

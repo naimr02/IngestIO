@@ -2,86 +2,238 @@
  * IngestIO — extraction worker (`ingestio.docs`).
  *
  * Lifecycle for one job:
- *   processing (0%) → download PDF from Supabase Storage via fresh signed URL
- *   → 25% → Gemini structured extraction → 50% → persist result_json (100%).
+ *   processing (0%) → download the PDF via a fresh signed URL → 25%
+ *   → decrypt the user's Gemini key → Gemini extraction → 50%
+ *   → persist result_json (100%) → delete the PDF and the key.
  *
- * Failures re-throw so BullMQ applies the exponential backoff strategy
- * (`backoffStrategy` in lib/queue/docQueue.ts); the process-level `failed`
- * listener marks the `jobs` row failed after the final attempt.
+ * Failures re-throw so BullMQ applies `backoffStrategy` (lib/queue/docQueue.ts).
+ * Once a job has finally failed, `handleFailedJob` marks the row and cleans up.
  */
 
-import { Worker, type Job } from 'bullmq';
+import { UnrecoverableError, Worker, type Job } from 'bullmq';
+import type IORedis from 'ioredis';
+import { deleteApiKey, loadApiKey } from '@ingestio/lib/byok';
+import { PermanentJobError, getUserMessage } from '@ingestio/lib/errors';
 import { QUEUES, backoffStrategy, createRedisConnection } from '@ingestio/lib/queue/docQueue';
 import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
-import { sanitizeMessage } from '@ingestio/lib/sanitize';
+import { redactError, sanitizeMessage } from '@ingestio/lib/sanitize';
 import { GeminiExtractionProvider } from '@ingestio/lib/extraction/gemini-provider';
 import type { ExtractionProvider } from '@ingestio/lib/extraction/provider';
-import { UnrecoverableJobError, validateExtractJobData } from '@ingestio/shared';
+import { MAX_UPLOAD_BYTES, extractJobDataSchema, jobIdSchema } from '@ingestio/shared';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import type { ExtractJobData } from '@ingestio/shared';
+import type { ExtractJobData, JobStatus } from '@ingestio/shared';
 
-/** Gemini inline_data ceiling (free tier). */
-export const MAX_PDF_BYTES = 20 * 1024 * 1024;
+/**
+ * Seconds an idle worker blocks waiting for a job. New jobs wake it at once, so
+ * this only sets how often it re-polls. BullMQ's default of 5 burns through
+ * Upstash's free command allowance.
+ */
+const DRAIN_DELAY_SECONDS = 30;
+
+/** Tries and base delay for the write that marks a job as failed. */
+const MARK_FAILED_TRIES = 3;
+const MARK_FAILED_DELAY_MS = 1_000;
 
 // Route stdout through the sanitizer so tokens/keys never reach log drains.
 const log = (msg: unknown) => console.log(sanitizeMessage(msg));
 const warn = (msg: unknown) => console.warn(sanitizeMessage(msg));
+const logError = (msg: unknown) => console.error(sanitizeMessage(msg));
 
-export interface DocWorkerOptions {
+export interface DocWorkerDeps {
+  supabase: SupabaseClient;
+  redis: IORedis;
+  provider: ExtractionProvider;
+}
+
+export interface DocWorkerOptions extends Partial<DocWorkerDeps> {
   concurrency?: number;
-  extractionProvider?: ExtractionProvider;
 }
 
-/** Instantiate the extraction worker. Pass a client for testability. */
-export function createDocWorker(
-  supabase?: SupabaseClient,
-  options: DocWorkerOptions = {},
-): Worker<ExtractJobData> {
-  const client = supabase ?? getSupabaseAdmin();
-  const provider = options.extractionProvider ?? new GeminiExtractionProvider();
+export interface DocWorker {
+  worker: Worker<ExtractJobData>;
+  /** Finish active jobs and their failure handling, then disconnect. */
+  close(): Promise<void>;
+}
 
-  return new Worker<ExtractJobData>(
-    QUEUES.docs,
-    (job) => processDocJob(job, client, provider),
-    {
-      connection: createRedisConnection(),
-      concurrency: options.concurrency ?? Number(process.env.WORKER_CONCURRENCY ?? 4),
-      settings: { backoffStrategy },
+/** Start the extraction worker. Pass dependencies to override them in tests. */
+export function createDocWorker(options: DocWorkerOptions = {}): DocWorker {
+  const deps: DocWorkerDeps = {
+    supabase: options.supabase ?? getSupabaseAdmin(),
+    redis: options.redis ?? createRedisConnection(),
+    provider: options.provider ?? new GeminiExtractionProvider(),
+  };
+
+  const worker = new Worker<ExtractJobData>(QUEUES.docs, (job) => processDocJob(job, deps), {
+    // BullMQ duplicates this connection for its blocking calls.
+    connection: deps.redis,
+    concurrency: options.concurrency ?? 4,
+    drainDelay: DRAIN_DELAY_SECONDS,
+    settings: { backoffStrategy },
+  });
+
+  // BullMQ doesn't await listeners, so track them for shutdown. An uncaught
+  // rejection in one would kill the process.
+  const failureHandlers = new Set<Promise<void>>();
+  worker.on('failed', (job, error) => {
+    const handler = handleFailedJob(job, error, deps)
+      .catch((err: unknown) => logError(`[doc.extract] failure handler: ${sanitizeMessage(err)}`))
+      .finally(() => failureHandlers.delete(handler));
+    failureHandlers.add(handler);
+  });
+  worker.on('error', (err) => logError(`doc worker error: ${err.message}`));
+
+  return {
+    worker,
+    async close() {
+      await worker.close();
+      await Promise.all(failureHandlers);
+      // BullMQ leaves connections it was given open.
+      await deps.redis.quit().catch(() => deps.redis.disconnect());
     },
-  );
+  };
 }
 
-/** Core processor: download → extract → persist. */
+/** Core processor: download → extract → persist → clean up. */
 export async function processDocJob(
   job: Job<ExtractJobData>,
-  supabase: SupabaseClient,
-  provider: ExtractionProvider,
+  deps: DocWorkerDeps,
 ): Promise<{ ok: true }> {
-  // A corrupt payload will never succeed — fail immediately, skip retries.
-  let data: ExtractJobData;
-  try {
-    data = validateExtractJobData(job.data);
-  } catch (err) {
-    throw new UnrecoverableJobError(err instanceof Error ? err.message : String(err));
-  }
-  const { jobId, userId, bucket, storagePath, mimeType, fileName } = data;
+  const { supabase, redis, provider } = deps;
 
-  await setJobState(supabase, jobId, { status: 'processing', progress: 0 });
+  // A corrupt payload will never succeed — fail immediately, skip retries.
+  const parsed = extractJobDataSchema.safeParse(job.data);
+  if (!parsed.success) {
+    const paths = parsed.error.issues.map((issue) => issue.path.join('.') || '(root)');
+    throw new PermanentJobError(`invalid job payload at: ${paths.join(', ')}`);
+  }
+  const data = parsed.data;
+  const { jobId, bucket, storagePath, mimeType } = data;
+
+  // BullMQ can deliver a job twice (a stalled worker, or a lost acknowledgement).
+  // Don't spend the user's quota on a job that already finished.
+  const status = await getJobStatus(supabase, jobId);
+  if (status === 'completed' || status === 'failed') {
+    log(`[doc.extract] job ${jobId} is already ${status}, skipping`);
+    await cleanUp(data, deps);
+    return { ok: true };
+  }
+
+  await reportProgress(job, supabase, jobId, 0, { status: 'processing' });
 
   const pdf = await downloadPdf(supabase, bucket, storagePath);
   await reportProgress(job, supabase, jobId, 25);
 
-  const result = await provider.extract({ pdf, mimeType, fileName });
+  const apiKey = await loadApiKey(redis, jobId);
+  let result;
+  try {
+    result = await provider.extract({ pdf, apiKey, mimeType });
+  } catch (err) {
+    // BullMQ persists this error in Redis, so the key must be gone from it.
+    throw redactError(err, [apiKey]);
+  }
   await reportProgress(job, supabase, jobId, 50);
 
-  await supabase
+  // The one write that must not fail quietly: without it the result is lost
+  // while BullMQ reports success. Throwing makes BullMQ retry the job.
+  const { error } = await supabase
     .from('jobs')
     .update({ status: 'completed', progress: 100, result_json: result, error: null })
     .eq('id', jobId);
-  await reportProgress(job, supabase, jobId, 100);
+  if (error) {
+    throw new Error(`failed to save the result of job ${jobId}: ${error.message}`);
+  }
 
-  log(`[doc.extract] job ${jobId} (user ${userId}) completed`);
+  await cleanUp(data, deps);
+  log(`[doc.extract] job ${jobId} completed`);
   return { ok: true };
+}
+
+/**
+ * BullMQ emits `failed` after every failed attempt. Act on the last one only:
+ * mark the row as failed, then delete the PDF and the key.
+ */
+export async function handleFailedJob(
+  job: Job<ExtractJobData> | undefined,
+  error: Error,
+  deps: DocWorkerDeps,
+): Promise<void> {
+  if (!job) {
+    logError(`[doc.extract] a job that no longer exists failed: ${error.message}`);
+    return;
+  }
+
+  const maxAttempts = job.opts.attempts ?? 1;
+  // BullMQ compares the name too, for errors from another copy of the package.
+  const isPermanent = error instanceof UnrecoverableError || error.name === 'UnrecoverableError';
+  if (!isPermanent && job.attemptsMade < maxAttempts) {
+    warn(
+      `[doc.extract] attempt ${job.attemptsMade}/${maxAttempts} of ${job.id} failed, will retry: ${error.message}`,
+    );
+    return;
+  }
+  logError(
+    `[doc.extract] ${job.id} failed after ${job.attemptsMade} attempt(s): ${error.message}`,
+  );
+
+  // Even a corrupt payload may still name its row.
+  const jobId = jobIdSchema.safeParse(job.data?.jobId);
+  if (jobId.success) await markFailed(deps.supabase, jobId.data, getUserMessage(error));
+
+  const data = extractJobDataSchema.safeParse(job.data);
+  if (data.success) await cleanUp(data.data, deps);
+}
+
+/** Nothing retries this write, and without it the page would poll forever. */
+async function markFailed(
+  supabase: SupabaseClient,
+  jobId: string,
+  userMessage: string,
+): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    const { error } = await supabase
+      .from('jobs')
+      .update({ status: 'failed', error: userMessage })
+      .eq('id', jobId)
+      .neq('status', 'completed');
+    if (!error) return;
+    if (attempt === MARK_FAILED_TRIES) {
+      logError(`[doc.extract] could not mark job ${jobId} as failed: ${error.message}`);
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, MARK_FAILED_DELAY_MS * attempt));
+  }
+}
+
+/** Delete the user's PDF and key. The job is over either way, so never throws. */
+async function cleanUp(data: ExtractJobData, { supabase, redis }: DocWorkerDeps): Promise<void> {
+  const { jobId, bucket, storagePath } = data;
+  await Promise.all([
+    supabase.storage
+      .from(bucket)
+      .remove([storagePath])
+      .then(({ error }) => {
+        if (error) throw error;
+      })
+      .catch((err: unknown) =>
+        warn(`[doc.extract] could not delete the PDF of job ${jobId}: ${sanitizeMessage(err)}`),
+      ),
+    deleteApiKey(redis, jobId).catch((err: unknown) =>
+      warn(
+        `[doc.extract] could not delete the key of job ${jobId}, it will expire: ${sanitizeMessage(err)}`,
+      ),
+    ),
+  ]);
+}
+
+async function getJobStatus(supabase: SupabaseClient, jobId: string): Promise<JobStatus> {
+  const { data, error } = await supabase
+    .from('jobs')
+    .select('status')
+    .eq('id', jobId)
+    .maybeSingle();
+  if (error) throw new Error(`failed to read job ${jobId}: ${error.message}`);
+  if (!data) throw new PermanentJobError(`job ${jobId} has no row`);
+  return data.status;
 }
 
 /** Download the PDF using a short-lived signed URL generated on demand. */
@@ -103,43 +255,30 @@ async function downloadPdf(
   }
 
   const pdf = Buffer.from(await res.arrayBuffer());
-  if (pdf.byteLength === 0) {
-    throw new Error(`PDF at ${bucket}/${storagePath} is empty`);
-  }
-  if (pdf.byteLength > MAX_PDF_BYTES) {
-    throw new Error(
-      `PDF is ${(pdf.byteLength / 1024 / 1024).toFixed(1)} MB — over the ${MAX_PDF_BYTES / 1024 / 1024} MB limit`,
+  if (pdf.byteLength === 0 || pdf.byteLength > MAX_UPLOAD_BYTES) {
+    throw new PermanentJobError(
+      `PDF at ${bucket}/${storagePath} has an invalid size: ${pdf.byteLength} bytes`,
     );
   }
   return pdf;
 }
 
-/** Progress lives in two places: Redis (BullMQ job) and Postgres (jobs row). */
+/**
+ * Progress lives in two places: Postgres (jobs row) and Redis (BullMQ job). It is
+ * informational, so a failed write is logged and the job carries on.
+ */
 async function reportProgress(
   job: Job<ExtractJobData>,
   supabase: SupabaseClient,
   jobId: string,
   progress: number,
+  patch: { status?: JobStatus } = {},
 ): Promise<void> {
-  await setJobState(supabase, jobId, { progress });
-  try {
-    await job.updateProgress(progress); // writes to Redis
-  } catch (err) {
-    warn(
-      `[doc.extract] failed to report Redis progress for job ${jobId}: ${
-        err instanceof Error ? err.message : String(err)
-      }`,
+  const { error } = await supabase.from('jobs').update({ progress, ...patch }).eq('id', jobId);
+  if (error) warn(`[doc.extract] failed to update job ${jobId}: ${error.message}`);
+  await job
+    .updateProgress(progress)
+    .catch((err: unknown) =>
+      warn(`[doc.extract] failed to report progress of job ${jobId}: ${sanitizeMessage(err)}`),
     );
-  }
-}
-
-async function setJobState(
-  supabase: SupabaseClient,
-  jobId: string,
-  patch: Record<string, unknown>,
-): Promise<void> {
-  const { error } = await supabase.from('jobs').update(patch).eq('id', jobId);
-  if (error) {
-    warn(`[doc.extract] failed to update job ${jobId}: ${error.message}`);
-  }
 }

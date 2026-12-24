@@ -1,123 +1,128 @@
 /**
- * IngestIO — API rate limiting with in-memory fallback.
+ * IngestIO — upload rate limiting.
  *
- * Used by the upload route to cap abusive submissions: 5 requests per minute
- * per client. The identifier prefers the authenticated user id and falls back
- * to the client IP (x-forwarded-for, first hop).
+ * Two sliding windows apply to every upload: one per user, and a looser one per
+ * IP, because guests can create new user IDs at will.
  *
- * Priority: Upstash Redis (distributed) > in-memory Map (single-instance).
- * Both use sliding window. In-memory is zero-config but doesn't share state
- * across instances — acceptable for dev/single-container deploys.
+ * Counters live in Upstash Redis. Without it, or when it is unreachable, they fall
+ * back to an in-memory Map, which is not shared across instances.
  */
 
 import { Ratelimit } from '@upstash/ratelimit';
 import { Redis } from '@upstash/redis';
 import { NextResponse } from 'next/server';
+import { sanitizeMessage } from '@ingestio/lib/sanitize';
 
-export const UPLOAD_RATE_LIMIT = 5;
-export const UPLOAD_RATE_WINDOW_SECONDS = 60;
+export const RATE_WINDOW_SECONDS = 60;
+export const UPLOAD_LIMITS = {
+  user: 5,
+  /** Higher than the user limit, since people can share an IP. */
+  ip: 15,
+} as const;
+type LimitScope = keyof typeof UPLOAD_LIMITS;
 
-// In-memory sliding window fallback
-const memoryStore = new Map<string, number[]>();
-let memoryCleanupCounter = 0;
-const MEMORY_CLEANUP_INTERVAL = 100; // run cleanup every N calls
-
-function memoryLimit(key: string): { success: boolean; limit: number; remaining: number; reset: number } {
-  const now = Date.now();
-  const windowMs = UPLOAD_RATE_WINDOW_SECONDS * 1000;
-  const windowStart = now - windowMs;
-
-  const timestamps = memoryStore.get(key) ?? [];
-  // Drop expired entries
-  const valid = timestamps.filter(ts => ts > windowStart);
-  valid.push(now);
-  memoryStore.set(key, valid);
-
-  // Periodic cleanup of stale keys (shortcut: probabilistic, not guaranteed; acceptable for dev/single-instance)
-  if (++memoryCleanupCounter >= MEMORY_CLEANUP_INTERVAL) {
-    memoryCleanupCounter = 0;
-    for (const [k, v] of memoryStore) if (v.every(ts => ts <= windowStart)) memoryStore.delete(k);
-  }
-
-  const limit = UPLOAD_RATE_LIMIT;
-  const remaining = Math.max(0, limit - valid.length);
-  const reset = Math.ceil((valid[0]! + windowMs) / 1000); // epoch seconds
-
-  return { success: valid.length <= limit, limit, remaining, reset };
+interface LimitResult {
+  success: boolean;
+  limit: number;
+  remaining: number;
+  /** Unix time in milliseconds, as in @upstash/ratelimit. */
+  reset: number;
 }
 
-let redisLimiter: Ratelimit | undefined;
+/** Accepted request times per key, oldest first. Exported for tests. */
+export const memoryStore = new Map<string, number[]>();
+const MEMORY_MAX_KEYS = 1_000;
+
+function memoryLimit(scope: LimitScope, id: string): LimitResult {
+  const now = Date.now();
+  const windowMs = RATE_WINDOW_SECONDS * 1000;
+  const isLive = (time: number) => time > now - windowMs;
+
+  // Drop stale keys once the map grows, so it can't grow without bound.
+  if (memoryStore.size >= MEMORY_MAX_KEYS) {
+    for (const [key, times] of memoryStore) if (!times.some(isLive)) memoryStore.delete(key);
+  }
+
+  const key = `${scope}:${id}`;
+  const times = (memoryStore.get(key) ?? []).filter(isLive);
+  const limit = UPLOAD_LIMITS[scope];
+  const success = times.length < limit;
+  // Rejected requests don't count, or a client that keeps trying never recovers.
+  if (success) times.push(now);
+  memoryStore.set(key, times);
+
+  return { success, limit, remaining: limit - times.length, reset: times[0]! + windowMs };
+}
+
+let redisLimiters: Record<LimitScope, Ratelimit> | undefined;
 let redisWarned = false;
 
-function getRedisLimiter(): Ratelimit | null {
-  const url = process.env.UPSTASH_REDIS_REST_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN;
-  if (!url || !token) {
+function getRedisLimiters(): Record<LimitScope, Ratelimit> | null {
+  if (!process.env.UPSTASH_REDIS_REST_URL || !process.env.UPSTASH_REDIS_REST_TOKEN) {
     if (!redisWarned) {
       console.warn('[rate-limit] UPSTASH_REDIS_REST_URL/TOKEN not set — using in-memory fallback');
       redisWarned = true;
     }
     return null;
   }
-  if (!redisLimiter) {
-    redisLimiter = new Ratelimit({
-      redis: Redis.fromEnv(),
-      limiter: Ratelimit.slidingWindow(UPLOAD_RATE_LIMIT, `${UPLOAD_RATE_WINDOW_SECONDS} s`),
-      prefix: 'ingestio:ratelimit',
-    });
+  if (!redisLimiters) {
+    const redis = Redis.fromEnv();
+    const create = (scope: LimitScope) =>
+      new Ratelimit({
+        redis,
+        limiter: Ratelimit.slidingWindow(UPLOAD_LIMITS[scope], `${RATE_WINDOW_SECONDS} s`),
+        prefix: `ingestio:ratelimit:${scope}`,
+      });
+    redisLimiters = { user: create('user'), ip: create('ip') };
   }
-  return redisLimiter;
+  return redisLimiters;
 }
 
-/** Identifier for one client: authenticated user id, else first IP hop. */
-export function getRateLimitIdentifier(request: Request, userId?: string): string {
-  if (userId) return `user:${userId}`;
-  const forwarded = request.headers.get('x-forwarded-for');
-  const ip = forwarded ? forwarded.split(',')[0]?.trim() : undefined;
-  return `ip:${ip ?? '127.0.0.1'}`;
+async function checkLimit(scope: LimitScope, id: string): Promise<LimitResult> {
+  const limiters = getRedisLimiters();
+  if (!limiters) return memoryLimit(scope, id);
+  try {
+    const result = await limiters[scope].limit(id);
+    // On a timeout the SDK lets the request through unchecked.
+    if (result.reason === 'timeout') throw new Error('timed out');
+    return result;
+  } catch (err) {
+    console.warn(`[rate-limit] Redis unavailable, using memory: ${sanitizeMessage(err)}`);
+    return memoryLimit(scope, id);
+  }
 }
 
 /**
- * Enforce the upload rate limit. Returns a `429` `NextResponse` (with standard
- * rate-limit headers) when the client is over the limit, or `null` to allow
- * the request through.
+ * First hop of x-forwarded-for. Vercel overwrites this header, so clients can't
+ * spoof it there; behind another host, make sure the proxy does the same.
  */
-export { memoryStore }; // for tests
+export function getClientIp(headers: Headers): string {
+  return headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+}
 
+/**
+ * Enforce both upload limits. Returns a `429` response when the client is over
+ * either one, or `null` to let the request through.
+ */
 export async function enforceUploadRateLimit(
   request: Request,
-  userId?: string,
+  userId: string,
 ): Promise<NextResponse | null> {
-  const redis = getRedisLimiter();
-  const key = getRateLimitIdentifier(request, userId);
-
-  let result: { success: boolean; limit: number; remaining: number; reset: number };
-  if (redis) {
-    try {
-      const r = await redis.limit(key);
-      result = { success: r.success, limit: r.limit, remaining: r.remaining, reset: r.reset };
-    } catch (err) {
-      console.warn(
-        `[rate-limit] Redis limiter error, falling back to memory: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-      result = memoryLimit(key);
-    }
-  } else {
-    result = memoryLimit(key);
-  }
-
+  let result = await checkLimit('user', userId);
+  if (result.success) result = await checkLimit('ip', getClientIp(request.headers));
   if (result.success) return null;
 
+  const retryAfter = Math.max(1, Math.ceil((result.reset - Date.now()) / 1000));
   return NextResponse.json(
-    { error: 'Rate limit exceeded. Please try again in 1 minute.' },
+    { error: `Too many uploads. Please try again in ${retryAfter} seconds.` },
     {
       status: 429,
       headers: {
+        'retry-after': String(retryAfter),
         'x-ratelimit-limit': String(result.limit),
-        'x-ratelimit-remaining': String(result.remaining),
-        'x-ratelimit-reset': String(result.reset),
+        'x-ratelimit-remaining': String(Math.max(0, result.remaining)),
+        // Unix time in seconds.
+        'x-ratelimit-reset': String(Math.ceil(result.reset / 1000)),
       },
     },
   );

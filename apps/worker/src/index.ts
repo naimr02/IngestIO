@@ -2,8 +2,8 @@
  * IngestIO — worker bootstrap.
  *
  * Boots the `ingestio.docs` extraction worker (see workers/docWorker.ts) and a
- * small health-check server. The `failed` listener marks a job failed in
- * Postgres once its attempts are exhausted.
+ * small health-check server, which the upload route also calls to wake the worker
+ * on Render's free tier.
  *
  * Run: npm run dev:worker (tsx) | npm run build && npm start (tsup → node)
  */
@@ -12,21 +12,16 @@ import 'dotenv/config';
 
 import http from 'node:http';
 
-import type { Job } from 'bullmq';
+import { assertByokConfigured } from '@ingestio/lib/byok';
 import { QUEUES } from '@ingestio/lib/queue/docQueue';
-import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
 import { sanitizeMessage } from '@ingestio/lib/sanitize';
 import { createDocWorker } from '@ingestio/workers/docWorker';
-import type { ExtractJobData } from '@ingestio/shared';
-
-const supabase = getSupabaseAdmin();
 
 const CONCURRENCY = Number(process.env.WORKER_CONCURRENCY ?? 4);
 
 // All stdout goes through the sanitizer — error messages can embed URLs,
 // Redis connection strings, or tokens that must never reach log drains.
 const log = (msg: unknown) => console.log(sanitizeMessage(msg));
-const warn = (msg: unknown) => console.warn(sanitizeMessage(msg));
 const logError = (msg: unknown) => console.error(sanitizeMessage(msg));
 
 /**
@@ -46,53 +41,33 @@ function startHealthServer(): http.Server {
   return server;
 }
 
-/**
- * BullMQ emits `failed` after EVERY failed attempt, so only update the `jobs`
- * row when the last attempt is exhausted.
- */
-async function handleFailed(job: Job<ExtractJobData> | undefined, error: Error): Promise<void> {
-  if (!job) return;
-
-  const maxAttempts = job.opts.attempts ?? 1;
-  // Unrecoverable errors (e.g. corrupt payloads) fail the job immediately,
-  // even though attemptsMade is below the limit — treat them as final.
-  const isFinalAttempt =
-    error.name === 'UnrecoverableError' || job.attemptsMade >= maxAttempts;
-
-  if (!isFinalAttempt) {
-    warn(
-      `[${job.name}] attempt ${job.attemptsMade}/${maxAttempts} failed, retrying with backoff: ${error.message}`,
-    );
-    return;
-  }
-
-  await supabase
-    .from('jobs')
-    .update({ status: 'failed', error: error.message })
-    .eq('id', job.data.jobId);
-
-  logError(`[${job.name}] failed after ${job.attemptsMade} attempt(s): ${error.message}`);
-}
-
 async function main(): Promise<void> {
+  assertByokConfigured();
+
   const healthServer = startHealthServer();
-
-  const docWorker = createDocWorker(supabase, { concurrency: CONCURRENCY });
-
-  docWorker.on('failed', handleFailed);
-  docWorker.on('completed', (job) => log(`[${job.name}] completed (${job.id})`));
-  docWorker.on('error', (err) => logError(`doc worker error: ${err.message}`));
+  const docWorker = createDocWorker({ concurrency: CONCURRENCY });
 
   log(`IngestIO worker listening on: ${QUEUES.docs} (concurrency ${CONCURRENCY})`);
 
+  let shuttingDown = false;
   const shutdown = async (): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     log('Shutting down…');
-    await new Promise<void>((resolve) => healthServer.close(() => resolve()));
-    await docWorker.close();
-    process.exit(0);
+    let exitCode = 0;
+    try {
+      // Worker first: the host must keep seeing a healthy service while active
+      // jobs finish.
+      await docWorker.close();
+    } catch (err) {
+      logError(`Shutdown error: ${sanitizeMessage(err)}`);
+      exitCode = 1;
+    }
+    healthServer.close();
+    process.exit(exitCode);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }
 
 main().catch((err) => {

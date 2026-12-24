@@ -1,9 +1,6 @@
 /**
- * Shared domain + queue types for IngestIO.
- *
- * NOTE: once the Supabase CLI is wired up, prefer `supabase gen types typescript`
- * for row types and map from the generated `Database` type — keep this file as
- * the single source of truth for queue payloads.
+ * Shared domain and API types for IngestIO. Types with a runtime schema (queue
+ * payload, extraction result) live in `schemas.ts`.
  */
 
 export const JOB_STATUSES = ['pending', 'processing', 'completed', 'failed'] as const;
@@ -20,23 +17,10 @@ export interface JobRow {
   progress: number;
   /** Normalized extraction output. */
   result_json: Record<string, unknown> | null;
-  /** Last failure message. */
+  /** User-safe failure message; the detail is only in the worker log. */
   error: string | null;
   created_at: string;
   updated_at: string;
-}
-
-/** Payload for a `doc.extract` job on the primary queue. */
-export interface ExtractJobData {
-  /** PK of the `jobs` row (used as the BullMQ jobId for idempotency). */
-  jobId: string;
-  userId: string;
-  /** Supabase Storage bucket containing the source document. */
-  bucket: string;
-  /** Object path within the bucket (mirrored in `jobs.payload_url`). */
-  storagePath: string;
-  mimeType?: string;
-  fileName?: string;
 }
 
 /** Response of `POST /api/jobs/upload` (HTTP 202). */
@@ -54,4 +38,9 @@ export interface JobStatusResponse {
   error: string | null;
   created_at: string;
   updated_at: string;
+}
+
+/** Response of `GET /api/jobs`: the caller's most recent jobs, newest first. */
+export interface JobListResponse {
+  jobs: JobStatusResponse[];
 }

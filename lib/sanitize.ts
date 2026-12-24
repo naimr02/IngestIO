@@ -15,8 +15,11 @@ const QUERY_SECRET_RE = /([?&](?:key|token|api[_-]?key|secret|password)=)[^&\s]*
 /**
  * Redact sensitive values from a log message. Accepts strings, `Error`s, and
  * arbitrary objects; always returns a single sanitized string.
+ *
+ * Pass known secrets (such as a user's Gemini key) in `secrets` to redact their
+ * exact value, since the patterns above can't cover every key format.
  */
-export function sanitizeMessage(value: unknown): string {
+export function sanitizeMessage(value: unknown, secrets: readonly string[] = []): string {
   const raw =
     typeof value === 'string'
       ? value
@@ -24,7 +27,8 @@ export function sanitizeMessage(value: unknown): string {
         ? `${value.name}: ${value.message}`
         : safeStringify(value);
 
-  return raw
+  return secrets
+    .reduce((text, secret) => (secret ? text.replaceAll(secret, '<redacted>') : text), raw)
     .replace(URL_CREDENTIALS_RE, '$1***@')
     .replace(QUERY_SECRET_RE, '$1<redacted>')
     .replace(JWT_RE, '<jwt>')
@@ -33,6 +37,23 @@ export function sanitizeMessage(value: unknown): string {
     .replace(SUPABASE_SERVICE_KEY_RE, '<supabase-service-key>')
     .replace(GENERIC_SECRET_RE, '$1_<redacted>')
     .trim();
+}
+
+/**
+ * Redact an error in place, keeping its class so retry logic still recognises it.
+ * BullMQ stores the message and stack of a failed job in Redis for days.
+ */
+export function redactError(err: unknown, secrets: readonly string[]): Error {
+  const error = err instanceof Error ? err : new Error(String(err));
+  // defineProperty, because `message` is a read-only getter on DOMException.
+  for (const property of ['message', 'stack'] as const) {
+    Object.defineProperty(error, property, {
+      value: sanitizeMessage(error[property] ?? '', secrets),
+      configurable: true,
+      writable: true,
+    });
+  }
+  return error;
 }
 
 function safeStringify(value: unknown): string {

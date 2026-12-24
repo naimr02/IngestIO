@@ -9,8 +9,8 @@ export function getBearerToken(headers: Headers): string | null {
 }
 
 /**
- * Resolve the authenticated user from the request, or null when the token is
- * missing, expired, or invalid. Users are scoped per tenant by `user.id`.
+ * Resolve the user by asking the Auth server, or null when the token is missing,
+ * expired or invalid. Also catches revoked sessions, so uploads use this.
  */
 export async function getRequestUser(
   supabase: SupabaseClient,
@@ -20,4 +20,19 @@ export async function getRequestUser(
   if (!token) return null;
   const { data, error } = await supabase.auth.getUser(token);
   return error ? null : data.user;
+}
+
+/**
+ * Resolve the user ID from the token's claims, or null as above. Verified locally
+ * when the project uses asymmetric signing keys, which matters for the 2 s status
+ * poll. With legacy symmetric keys supabase-js asks the Auth server instead.
+ */
+export async function getRequestUserId(
+  supabase: SupabaseClient,
+  headers: Headers,
+): Promise<string | null> {
+  const token = getBearerToken(headers);
+  if (!token) return null;
+  const { data, error } = await supabase.auth.getClaims(token);
+  return error ? null : (data?.claims.sub ?? null);
 }

@@ -1,0 +1,7 @@
+# Settings for the local Supabase stack (`supabase start`). Everything left out
+# keeps the CLI's default. This file does not change the hosted project.
+project_id = "ingestio"
+
+[auth]
+# The page signs guests in anonymously.
+enable_anonymous_sign_ins = true

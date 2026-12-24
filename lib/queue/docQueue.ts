@@ -8,17 +8,19 @@
  * Retry strategy (exponential backoff, 3 attempts, so 2 waits):
  *   generic failures → 2s, 4s
  *   rate-limited (429) → 60s, 120s
- *   After the final attempt the worker's `failed` listener marks the `jobs` row
- *   as `failed`.
+ *   permanent failures (`PermanentJobError`) → no retry
+ *   After the final attempt the worker marks the `jobs` row as `failed` and
+ *   deletes the PDF and the user's Gemini key.
  *
  * The queue runs on Upstash Redis; the free tier (256 MB) is why completed/failed
  * job history is capped via `removeOnComplete` / `removeOnFail`.
  */
 
 import { Queue, type BackoffStrategy, type BackoffOptions, type JobsOptions } from 'bullmq';
-import IORedis from 'ioredis';
+import IORedis, { type RedisOptions } from 'ioredis';
 import { isRateLimited } from '@ingestio/lib/gemini/client';
-import { validateExtractJobData } from '@ingestio/shared';
+import { sanitizeMessage } from '@ingestio/lib/sanitize';
+import { extractJobDataSchema } from '@ingestio/shared';
 import type { ExtractJobData } from '@ingestio/shared';
 
 /** Redis keys / queue names — treat as an operational contract. */
@@ -63,54 +65,62 @@ export const DEFAULT_JOB_OPTIONS: JobsOptions = {
 };
 
 /**
- * ioredis connection for Upstash Redis.
+ * ioredis connection for Upstash Redis. The `rediss://` scheme enables TLS.
  *
- * BullMQ requires `maxRetriesPerRequest: null` (it owns its own retry logic) —
- * without it BullMQ throws "connection is not ready". The `rediss://` scheme
- * enables TLS; pass `tls: {}` here instead if you only have a `redis://` URL.
- *
- * Each Queue/Worker must get its own connection (BullMQ uses blocking commands),
- * so call this per instance rather than sharing a singleton.
+ * With no options it suits a BullMQ `Worker`: `maxRetriesPerRequest: null` is
+ * required there, and the offline queue stays on so the worker waits out a Redis
+ * outage. Web requests must fail fast instead, so they override both.
  */
-export function createRedisConnection(enableOfflineQueue = false, url?: string): IORedis {
-  const redisUrl = url ?? process.env.UPSTASH_REDIS_URL;
+export function createRedisConnection(options: RedisOptions = {}): IORedis {
+  const redisUrl = process.env.UPSTASH_REDIS_URL;
   if (!redisUrl) {
     throw new Error('UPSTASH_REDIS_URL is not set — see .env.example');
   }
-  return new IORedis(redisUrl, {
-    maxRetriesPerRequest: null,
-    enableOfflineQueue,
-  });
+  const redis = new IORedis(redisUrl, { maxRetriesPerRequest: null, ...options });
+  // Without a listener ioredis prints the raw error to stderr.
+  redis.on('error', (err) => console.error(`[redis] ${sanitizeMessage(err)}`));
+  return redis;
 }
 
-// A Queue holds a connection — keep it as a module-level singleton.
+// The web app's connections are module-level singletons, reused across requests.
 
+let webRedis: IORedis | undefined;
 let docQueue: Queue<ExtractJobData> | undefined;
 
-/** Primary extraction queue (web app enqueues, worker consumes). */
+/**
+ * Connection for plain commands in web requests. Commands wait for a (re)connect,
+ * but for 5 seconds at most, so an unreachable Redis can't hang an upload.
+ */
+export function getWebRedis(): IORedis {
+  webRedis ??= createRedisConnection({ maxRetriesPerRequest: 1, commandTimeout: 5_000 });
+  return webRedis;
+}
+
+/** Primary extraction queue, as used by the web app to enqueue. */
 export function getDocQueue(): Queue<ExtractJobData> {
   if (!docQueue) {
     docQueue = new Queue<ExtractJobData>(QUEUES.docs, {
-      connection: createRedisConnection(),
+      // BullMQ advises no offline queue for a `Queue`, so `add` fails fast.
+      connection: createRedisConnection({ enableOfflineQueue: false }),
       defaultJobOptions: DEFAULT_JOB_OPTIONS,
     });
+    docQueue.on('error', (err) => console.error(`[queue] ${sanitizeMessage(err)}`));
   }
   return docQueue;
 }
 
 /**
  * Convenience enqueue helper. The BullMQ jobId is derived from the `jobs` row
- * PK, so re-submitting the same document is idempotent (BullMQ ignores a jobId
- * that already exists) and the worker can look the row up deterministically.
+ * PK, so enqueueing the same job twice is a no-op.
  *
- * The payload is validated before the queue is even touched, so a malformed
- * payload fails fast instead of reaching a worker.
+ * The payload is validated before the queue is even touched. Unknown properties
+ * are stripped, so nothing but the schema's fields can reach Redis.
  *
  * NOTE: the prefix uses a hyphen, not a colon — colons are reserved Redis key
  * delimiters and BullMQ rejects custom jobIds containing them (HTTP 503).
  */
 export async function enqueueExtraction(data: ExtractJobData): Promise<void> {
-  const valid = validateExtractJobData(data);
+  const valid = extractJobDataSchema.parse(data);
   await getDocQueue().add(JOB_NAMES.extract, valid, {
     jobId: `ingestio-${valid.jobId}`,
   });
