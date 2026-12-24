@@ -2,7 +2,7 @@
   "name": "ingestio",
   "version": "0.1.0",
   "private": true,
-  "description": "Open-source background document operations platform: multi-tenant PDF uploads, AI extraction on BullMQ/Upstash Redis, metadata in Supabase Postgres.",
+  "description": "Turns PDFs into structured JSON in the background, with Next.js, BullMQ, Supabase and Gemini.",
   "workspaces": [
     "apps/*",
     "packages/*"
