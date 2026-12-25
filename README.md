@@ -28,19 +28,25 @@ flowchart LR
 
 - **Upload checks.** Files are limited to 4 MB, because Vercel rejects request bodies
   over 4.5 MB, and must start with the `%PDF-` magic bytes. Sliding windows in Redis
-  allow 5 uploads a minute per user and 15 per IP.
+  allow 5 uploads a minute per user and 15 per IP. A user can have 3 unfinished jobs,
+  and new uploads are turned away while 40 jobs are waiting.
 - **Bring your own key.** The browser keeps the Gemini key in memory and sends it in the
   `x-gemini-api-key` header. The API encrypts it with AES-256-GCM, bound to the job ID,
   in a Redis entry that expires after an hour. The worker deletes it when the job ends.
   The app never writes it to Postgres, the BullMQ payload or a log.
 - **Extraction.** The worker sends the PDF to `gemini-3.8-flash` with a JSON schema and
   checks the reply with Zod: `document_type`, `summary`, `fields[]` and `line_items[]`.
-- **Retries.** Each job gets 3 attempts, with waits of 2 s and 4 s, or 60 s and 120 s
-  after a Gemini 429. Errors that would repeat, such as a rejected key, fail at once.
+- **Retries.** Each job gets 3 attempts. The waits are 15 s and 60 s when Gemini is
+  unavailable, as long as Google asks (or 60 s and 120 s) after a 429, and 2 s and 4 s
+  otherwise. Timeouts and unreadable replies get 2 attempts. Errors that would repeat,
+  such as a rejected key, fail at once.
 - **Data access.** Row-level security lets users read only their own jobs and write
   nothing. The PDF is deleted when its job completes or finally fails.
+- **Clean-up.** While it is awake, the worker sweeps every 10 minutes: it fails jobs
+  that have not moved for 2 hours and deletes PDFs that an outage left behind.
 - **Free hosting.** Render stops a free service after 15 idle minutes, so each upload
-  also calls the worker's URL to start it. A cold start takes about a minute.
+  also calls the worker's URL to start it. A status poll does the same, at most every
+  2 minutes, when its job has not moved for a minute. A cold start takes about a minute.
 
 **Stack:** Node.js 24, TypeScript 6, Next.js 16, React 19, BullMQ 6, Zod 4, Supabase,
 Upstash Redis, Tailwind CSS 4, Vitest and Playwright.
@@ -79,7 +85,7 @@ curl http://localhost:3000/api/jobs/upload \
 You need Node.js 22.18 or newer (`.nvmrc` pins 24), a [Supabase](https://supabase.com)
 project and an [Upstash](https://upstash.com) Redis database.
 
-1. In Supabase, turn on anonymous sign-ins under Authentication, then run the two files
+1. In Supabase, turn on anonymous sign-ins under Authentication, then run the files
    in `supabase/migrations` in order in the SQL Editor. With the
    [Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started)
    installed and linked, `npm run db:migrate` does the same.
@@ -119,14 +125,17 @@ CI runs everything on each pull request.
 - **Web, on Vercel:** set the root directory to `apps/web`.
 - **Worker, on Render:** create a Blueprint from [`render.yaml`](render.yaml). It is a web
   service because Render has no free background workers.
-- `BYOK_ENCRYPTION_KEY` and `UPSTASH_REDIS_URL` must be identical on both. Set
+- **Database first:** run any new file in `supabase/migrations` before you deploy the
+  code that came with it.
+- `BYOK_ENCRYPTION_KEY`, `UPSTASH_REDIS_URL` and, if you set it,
+  `SUPABASE_STORAGE_BUCKET` must be identical on both. Set
   `WORKER_WAKE_URL` on Vercel to the worker's public URL.
 
 ## Known limits
 
 - Status updates come from polling, not a push channel.
-- If saving a finished result fails, the retry extracts again and uses quota again.
-- If Redis loses a job, its PDF stays in storage. Nothing sweeps the bucket.
+- If saving a finished result fails 3 times, the job extracts again and uses quota again.
+- If Redis loses a job, it stays unfinished until the sweep, 2 hours later.
 - On Gemini's free tier, Google may use uploaded content to improve its products.
 
 ## License

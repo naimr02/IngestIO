@@ -7,11 +7,15 @@ import { UnrecoverableError } from 'bullmq';
 
 const DEFAULT_USER_MESSAGE = 'Extraction failed. Please try uploading the document again.';
 
-/** A failure worth retrying. */
+/**
+ * A failure worth retrying. `maxAttempts` lowers the queue's limit for failures that
+ * will probably repeat, since every attempt spends the user's quota.
+ */
 export class JobError extends Error {
   constructor(
     message: string,
     readonly userMessage: string = DEFAULT_USER_MESSAGE,
+    readonly maxAttempts: number = Infinity,
   ) {
     super(message);
     this.name = new.target.name;

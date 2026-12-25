@@ -78,6 +78,20 @@ test('a 401 on upload asks for a new session, which then works', async ({ backen
   await expect(ingest.job).toContainText('Pending');
 });
 
+test('a 503 while checking the session keeps the guest signed in', async ({ backend, ingest }) => {
+  const message = 'Sign-in could not be checked. Please try again in a moment.';
+  await ingest.prepareUpload();
+  backend.uploadReply = { status: 503, json: { error: message } };
+  await ingest.startButton.click();
+  await expect(ingest.alert).toHaveText(message);
+  await expect(ingest.page.getByText('Guest session active')).toBeVisible();
+  await expect(ingest.guestButton).toBeHidden();
+
+  backend.uploadReply = null;
+  await ingest.startButton.click();
+  await expect(ingest.job).toContainText('Pending');
+});
+
 test('polling continues with the new token after Supabase refreshes it', async ({
   backend,
   ingest,

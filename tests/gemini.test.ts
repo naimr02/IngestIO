@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { JobError, PermanentJobError } from '@ingestio/lib/errors';
-import { GeminiRateLimitError, extractStructuredJsonFromPdf } from '@ingestio/lib/gemini/client';
+import {
+  GeminiRateLimitError,
+  GeminiUnavailableError,
+  extractStructuredJsonFromPdf,
+} from '@ingestio/lib/gemini/client';
 import { EXTRACTION, GEMINI_KEY, PDF } from './helpers';
 
 function geminiReply(text: string, finishReason = 'STOP'): Response {
@@ -72,21 +76,64 @@ describe('extractStructuredJsonFromPdf', () => {
     ['invalid JSON', '{"summary": "secret contents'],
     ['another shape', '{"summary": "secret contents"}'],
     ['no text', ''],
-  ])('retries on %s, without quoting the document', async (_label, text) => {
+  ])('retries once on %s, without quoting the document', async (_label, text) => {
     fetchMock.mockResolvedValue(geminiReply(text));
     const error = await extractError();
     expect(error).toBeInstanceOf(JobError);
+    expect(error).toMatchObject({ maxAttempts: 2 });
     expect((error as Error).message).not.toContain('secret contents');
   });
 
-  it('marks a 429 as rate limited', async () => {
-    fetchMock.mockResolvedValue(new Response('slow down', { status: 429 }));
-    expect(await extractError()).toBeInstanceOf(GeminiRateLimitError);
+  it('names an unusual finish reason in the log message', async () => {
+    fetchMock.mockResolvedValue(geminiReply('', 'OTHER'));
+    expect(await extractError()).toMatchObject({ message: expect.stringContaining('OTHER') });
+  });
+
+  it('drops the characters Postgres rejects, and keeps the rest', async () => {
+    const summary = 'a\\u0000b \\ud800c \\udc00d \\ud83d\\ude00 é';
+    const text = JSON.stringify({ ...EXTRACTION, summary: 'SUMMARY' }).replace('SUMMARY', summary);
+    fetchMock.mockResolvedValue(geminiReply(text));
+    await expect(extract()).resolves.toEqual({ ...EXTRACTION, summary: 'ab c d 😀 é' });
+  });
+
+  it('retries a timeout only once, even when the body is what hangs', async () => {
+    const timeout = new DOMException('The operation timed out', 'TimeoutError');
+    const hanging = new Response(new ReadableStream({ start: (stream) => stream.error(timeout) }));
+    for (const arrange of [
+      () => fetchMock.mockRejectedValueOnce(timeout),
+      () => fetchMock.mockResolvedValueOnce(hanging),
+    ]) {
+      arrange();
+      const error = await extractError();
+      expect(error).toBeInstanceOf(JobError);
+      expect(error).toMatchObject({
+        maxAttempts: 2,
+        userMessage: expect.stringContaining('too long'),
+      });
+    }
+  });
+
+  it('treats a network error as Gemini being unavailable', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'));
+    expect(await extractError()).toBeInstanceOf(GeminiUnavailableError);
+  });
+
+  it('marks a 429 as rate limited, with the wait Google asks for', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('slow down', { status: 429 }));
+    const plain = await extractError();
+    expect(plain).toBeInstanceOf(GeminiRateLimitError);
+    expect(plain).toMatchObject({ retryDelayMs: undefined });
+
+    const details = [
+      { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '34.5s' },
+    ];
+    fetchMock.mockResolvedValueOnce(Response.json({ error: { details } }, { status: 429 }));
+    expect(await extractError()).toMatchObject({ retryDelayMs: 34_500 });
   });
 
   it.each([408, 500, 503, 504])('retries a %i', async (status) => {
     fetchMock.mockResolvedValue(new Response('try later', { status }));
-    expect(await extractError()).toBeInstanceOf(JobError);
+    expect(await extractError()).toBeInstanceOf(GeminiUnavailableError);
   });
 
   it.each([

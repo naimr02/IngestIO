@@ -27,25 +27,31 @@ export type ExtractJobData = z.infer<typeof extractJobDataSchema>;
 /** A Gemini API key. */
 export const geminiApiKeySchema = z.string().trim().regex(GEMINI_KEY_PATTERN);
 
+/**
+ * Text from Gemini, without the characters that Postgres rejects in `jsonb`: NUL and
+ * unpaired surrogates. `overwrite` leaves the JSON Schema below unchanged.
+ */
+const extractedText = z.string().overwrite((value) => value.replace(/[\0\p{Surrogate}]/gu, ''));
+
 /** Shape Gemini must return. Values stay strings so amounts keep their format. */
 export const extractionResultSchema = z.object({
-  document_type: z.string().describe('Kind of document, e.g. "invoice", "contract", "resume".'),
-  summary: z.string().describe('One or two sentences describing the document.'),
+  document_type: extractedText.describe('Kind of document, e.g. "invoice", "contract", "resume".'),
+  summary: extractedText.describe('One or two sentences describing the document.'),
   fields: z
     .array(
       z.object({
-        name: z.string().describe('snake_case field name, e.g. "invoice_number".'),
-        value: z.string().describe('Value as printed; dates in ISO 8601.'),
+        name: extractedText.describe('snake_case field name, e.g. "invoice_number".'),
+        value: extractedText.describe('Value as printed; dates in ISO 8601.'),
       }),
     )
     .describe('Key facts in the document. Empty if there are none.'),
   line_items: z
     .array(
       z.object({
-        description: z.string(),
-        quantity: z.string().nullable(),
-        unit_price: z.string().nullable(),
-        amount: z.string().nullable(),
+        description: extractedText,
+        quantity: extractedText.nullable(),
+        unit_price: extractedText.nullable(),
+        amount: extractedText.nullable(),
       }),
     )
     .describe('Rows of an itemised table. Empty if there are none.'),

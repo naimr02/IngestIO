@@ -5,6 +5,8 @@
 
 export const JOB_STATUSES = ['pending', 'processing', 'completed', 'failed'] as const;
 export type JobStatus = (typeof JOB_STATUSES)[number];
+/** Statuses of a job that still has work to do. */
+export const UNFINISHED_STATUSES = ['pending', 'processing'] as const satisfies JobStatus[];
 
 /** Row shape of `public.jobs`. */
 export interface JobRow {
@@ -19,6 +21,8 @@ export interface JobRow {
   result_json: Record<string, unknown> | null;
   /** User-safe failure message; the detail is only in the worker log. */
   error: string | null;
+  /** When the PDF was deleted. Null while it may still be in storage. */
+  file_deleted_at: string | null;
   created_at: string;
   updated_at: string;
 }

@@ -11,6 +11,9 @@ services:
     # Not `npm start`, so that SIGTERM reaches the worker directly.
     startCommand: node apps/worker/dist/index.js
     healthCheckPath: /
+    # Longest run of a job: 30 s for the download, 120 s for Gemini, then the writes.
+    # Render's default of 30 s would kill it, and the retry would spend quota again.
+    maxShutdownDelaySeconds: 180
     autoDeployTrigger: checksPass
     envVars:
       # `sync: false`: Render asks for the value when it creates the service.

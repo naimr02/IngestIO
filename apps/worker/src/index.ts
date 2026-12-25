@@ -1,9 +1,9 @@
 /**
  * IngestIO — worker bootstrap.
  *
- * Boots the `ingestio.docs` extraction worker (see workers/docWorker.ts) and a
- * small health-check server, which the upload route also calls to wake the worker
- * on Render's free tier.
+ * Boots the `ingestio.docs` extraction worker (see workers/docWorker.ts), the
+ * clean-up sweep (workers/sweeper.ts) and a small health-check server, which the web
+ * app also calls to wake the worker on Render's free tier.
  *
  * Run: npm run dev:worker (tsx) | npm run build && npm start (tsup → node)
  */
@@ -15,7 +15,9 @@ import http from 'node:http';
 import { assertByokConfigured } from '@ingestio/lib/byok';
 import { QUEUES } from '@ingestio/lib/queue/docQueue';
 import { sanitizeMessage } from '@ingestio/lib/sanitize';
+import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
 import { createDocWorker } from '@ingestio/workers/docWorker';
+import { startSweeper } from '@ingestio/workers/sweeper';
 
 const CONCURRENCY = Number(process.env.WORKER_CONCURRENCY ?? 4);
 
@@ -46,6 +48,7 @@ async function main(): Promise<void> {
 
   const healthServer = startHealthServer();
   const docWorker = createDocWorker({ concurrency: CONCURRENCY });
+  const stopSweeper = startSweeper(getSupabaseAdmin());
 
   log(`IngestIO worker listening on: ${QUEUES.docs} (concurrency ${CONCURRENCY})`);
 
@@ -54,6 +57,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     log('Shutting down…');
+    stopSweeper();
     let exitCode = 0;
     try {
       // Worker first: the host must keep seeing a healthy service while active

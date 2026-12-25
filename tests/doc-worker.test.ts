@@ -93,14 +93,19 @@ describe('processDocJob', () => {
       mimeType: 'application/pdf',
     });
     expect(row()).toMatchObject({ status: 'completed', progress: 100, result_json: EXTRACTION });
-    expect(supabase.writes.map((write) => write.progress)).toEqual([0, 25, 50, 100]);
+    expect(supabase.writes.flatMap((write) => write.progress ?? [])).toEqual([0, 25, 50, 100]);
+    expect(row().file_deleted_at).toEqual(expect.any(String));
     expectCleanedUp();
     expect(printed() + JSON.stringify(supabase.writes)).not.toContain(GEMINI_KEY);
   });
 
   it('throws when the completed write fails, and keeps what a retry needs', async () => {
+    vi.useFakeTimers();
     supabase.fail = (operation, values) => operation === 'update' && values?.status === 'completed';
-    const error = await processError();
+    const pending = processError();
+    await vi.runAllTimersAsync();
+    const error = await pending;
+    expect(supabase.writes.filter((write) => write.status === 'completed')).toHaveLength(3);
     expect(error).toBeInstanceOf(Error);
     expect(error).not.toBeInstanceOf(UnrecoverableError);
     expect((error as Error).message).toContain('failed to save the result');
@@ -111,6 +116,33 @@ describe('processDocJob', () => {
     await process(bullJob({ attemptsMade: 1 }));
     expect(row()).toMatchObject({ status: 'completed', result_json: EXTRACTION });
     expectCleanedUp();
+  });
+
+  it('retries the completed write by itself before extracting again', async () => {
+    vi.useFakeTimers();
+    let failures = 2;
+    supabase.fail = (_operation, values) => values?.status === 'completed' && failures-- > 0;
+    const pending = process();
+    await vi.runAllTimersAsync();
+    await expect(pending).resolves.toEqual({ ok: true });
+    expect(extract).toHaveBeenCalledOnce();
+    expect(row()).toMatchObject({ status: 'completed', result_json: EXTRACTION });
+  });
+
+  it('gives up at once when Postgres rejects the result itself', async () => {
+    supabase.failCode = '22P05'; // untranslatable_character
+    supabase.fail = (_operation, values) => values?.status === 'completed';
+    expect(await processError()).toBeInstanceOf(UnrecoverableError);
+    expect(supabase.writes.filter((write) => write.status === 'completed')).toHaveLength(1);
+  });
+
+  it('stops early when a failure has a lower limit of attempts', async () => {
+    extract.mockRejectedValue(new JobError(`timed out ${GEMINI_KEY}`, 'Too long.', 2));
+    expect(await processError()).not.toBeInstanceOf(UnrecoverableError);
+    const last = await process(bullJob({ attemptsMade: 1 })).catch((err: unknown) => err);
+    expect(last).toBeInstanceOf(PermanentJobError);
+    expect(last).toMatchObject({ userMessage: 'Too long.' });
+    expect(`${(last as Error).message}${(last as Error).stack}`).not.toContain(GEMINI_KEY);
   });
 
   it.each(['completed', 'failed'])('does not extract again when the row is %s', async (status) => {
@@ -133,6 +165,7 @@ describe('processDocJob', () => {
     redis.del.mockRejectedValue(new Error('down'));
     await expect(process()).resolves.toEqual({ ok: true });
     expect(row().status).toBe('completed');
+    expect(row().file_deleted_at).toBeNull(); // so the sweep finds it
     expect(printed()).toContain('could not delete the PDF');
     expect(printed()).toContain('could not delete the key');
   });

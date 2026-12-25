@@ -28,6 +28,10 @@ export class FakeSupabase {
   /** Every value sent to Postgres, to check that no secret is among them. */
   writes: Row[] = [];
   fail: (operation: Operation, values?: Row) => boolean = () => false;
+  /** Postgres error code of the errors that `fail` causes. */
+  failCode: string | undefined;
+  /** When set, what every token check answers, as supabase-js reports it. */
+  authError: Error | null = null;
 
   get client(): SupabaseClient {
     return this as unknown as SupabaseClient;
@@ -42,6 +46,7 @@ export class FakeSupabase {
       payload_url: 'path.pdf',
       result_json: null,
       error: null,
+      file_deleted_at: null,
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
       ...row,
@@ -51,17 +56,21 @@ export class FakeSupabase {
   }
 
   #error(operation: Operation, values?: Row) {
-    return this.fail(operation, values) ? { message: `${operation} exploded` } : null;
+    return this.fail(operation, values)
+      ? { message: `${operation} exploded`, code: this.failCode }
+      : null;
   }
 
   auth = {
     getUser: async (token: string) => {
+      if (this.authError) return { data: { user: null }, error: this.authError };
       const id = /^token-(.+)$/.exec(token)?.[1];
       return id
         ? { data: { user: { id } }, error: null }
         : { data: { user: null }, error: { message: 'bad token' } };
     },
     getClaims: async (token: string) => {
+      if (this.authError) return { data: null, error: this.authError };
       const sub = /^token-(.+)$/.exec(token)?.[1];
       return sub
         ? { data: { claims: { sub } }, error: null }
@@ -93,7 +102,8 @@ export class FakeSupabase {
     let operation: Operation = 'select';
     let values: Row = {};
     let limit = Infinity;
-    let descendingBy: string | undefined;
+    let orderBy: string | undefined;
+    let ascending = true;
 
     const run = () => {
       const error = this.#error(operation, values);
@@ -108,8 +118,12 @@ export class FakeSupabase {
         for (const row of matches) Object.assign(row, values);
         return { data: null, error: null };
       }
-      const by = descendingBy;
-      if (by) matches.sort((a, b) => String(b[by]).localeCompare(String(a[by])));
+      const by = orderBy;
+      if (by) {
+        matches.sort(
+          (a, b) => String(a[by]).localeCompare(String(b[by])) * (ascending ? 1 : -1),
+        );
+      }
       return { data: matches.slice(0, limit), error: null };
     };
 
@@ -123,7 +137,22 @@ export class FakeSupabase {
       neq: (column: string, value: unknown) => (
         filters.push((row) => row[column] !== value), query
       ),
-      order: (column: string) => ((descendingBy = column), query),
+      in: (column: string, list: readonly unknown[]) => (
+        filters.push((row) => list.includes(row[column])), query
+      ),
+      is: (column: string, value: null) => (
+        filters.push((row) => row[column] === value), query
+      ),
+      // Every comparison here is between ISO times, which sort as text.
+      lt: (column: string, value: string) => (
+        filters.push((row) => String(row[column]) < value), query
+      ),
+      gt: (column: string, value: string) => (
+        filters.push((row) => String(row[column]) > value), query
+      ),
+      order: (column: string, options?: { ascending?: boolean }) => (
+        (orderBy = column), (ascending = options?.ascending ?? true), query
+      ),
       limit: (count: number) => ((limit = count), query),
       maybeSingle: async () => {
         const { data, error } = run();

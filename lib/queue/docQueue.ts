@@ -7,7 +7,9 @@
  *
  * Retry strategy (exponential backoff, 3 attempts, so 2 waits):
  *   generic failures → 2s, 4s
- *   rate-limited (429) → 60s, 120s
+ *   Gemini unavailable (5xx, network) → 15s, 60s
+ *   rate-limited (429) → the wait Google asks for (5 min at most), else 60s, 120s
+ *   timeouts and unreadable replies → 2 attempts (`JobError.maxAttempts`)
  *   permanent failures (`PermanentJobError`) → no retry
  *   After the final attempt the worker marks the `jobs` row as `failed` and
  *   deletes the PDF and the user's Gemini key.
@@ -18,7 +20,7 @@
 
 import { Queue, type BackoffStrategy, type BackoffOptions, type JobsOptions } from 'bullmq';
 import IORedis, { type RedisOptions } from 'ioredis';
-import { isRateLimited } from '@ingestio/lib/gemini/client';
+import { GeminiRateLimitError, GeminiUnavailableError } from '@ingestio/lib/gemini/client';
 import { sanitizeMessage } from '@ingestio/lib/sanitize';
 import { extractJobDataSchema } from '@ingestio/shared';
 import type { ExtractJobData } from '@ingestio/shared';
@@ -38,15 +40,29 @@ export const JOB_NAMES = {
 export const RETRY_BASE_DELAY_MS = 2_000;
 /** Base delay (ms) for rate-limited (429) failures: 60s → 120s. */
 export const RATE_LIMIT_BASE_DELAY_MS = 60_000;
+/** Longest wait after a 429, whatever Google asks: the user's key expires in an hour. */
+export const RATE_LIMIT_MAX_DELAY_MS = 5 * 60_000;
+/** Base delay (ms) when Gemini is unavailable: 15s → 60s. */
+export const UNAVAILABLE_BASE_DELAY_MS = 15_000;
+
+/** Add up to 20%, so jobs that failed together don't all retry together. */
+const withJitter = (delayMs: number) => Math.round(delayMs * (1 + Math.random() * 0.2));
 
 /**
  * Custom backoff strategy. BullMQ's built-in strategies can't inspect the
- * error, so `custom` + this function is how we give 429s a much longer wait.
+ * error, so `custom` + this function is how each kind of failure gets its own wait.
  * Must be passed as `WorkerOptions.settings.backoffStrategy`.
  */
 export const backoffStrategy: BackoffStrategy = (attemptsMade, _type, err) => {
-  const base = isRateLimited(err) ? RATE_LIMIT_BASE_DELAY_MS : RETRY_BASE_DELAY_MS;
-  return base * 2 ** Math.max(0, attemptsMade - 1);
+  const retries = Math.max(0, attemptsMade - 1);
+  if (err instanceof GeminiRateLimitError) {
+    const delay = err.retryDelayMs ?? RATE_LIMIT_BASE_DELAY_MS * 2 ** retries;
+    return Math.min(withJitter(Math.max(delay, RETRY_BASE_DELAY_MS)), RATE_LIMIT_MAX_DELAY_MS);
+  }
+  if (err instanceof GeminiUnavailableError) {
+    return withJitter(UNAVAILABLE_BASE_DELAY_MS * 4 ** retries);
+  }
+  return RETRY_BASE_DELAY_MS * 2 ** retries;
 };
 
 /** Job-level marker that routes retry delays through `backoffStrategy`. */
@@ -54,8 +70,7 @@ const CUSTOM_BACKOFF: BackoffOptions = { type: 'custom' };
 
 /**
  * Defaults applied to every job on the primary queue.
- * 3 attempts = 1 initial run + 2 retries, so retries add ~6s of waiting for
- * generic failures and ~3 minutes for rate-limited jobs.
+ * 3 attempts = 1 initial run + 2 retries. `backoffStrategy` sets the waits.
  */
 export const DEFAULT_JOB_OPTIONS: JobsOptions = {
   attempts: 3,
@@ -110,18 +125,51 @@ export function getDocQueue(): Queue<ExtractJobData> {
 }
 
 /**
+ * Limit how long a web request waits for the queue. BullMQ waits for a connection
+ * for as long as ioredis keeps trying, which is forever.
+ */
+const QUEUE_TIMEOUT_MS = 5_000;
+
+async function withTimeout<T>(work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error('the queue timed out')), QUEUE_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Most jobs that may wait for a worker slot. A Gemini call can hold one of the 4
+ * slots for 2 minutes, so 40 jobs are up to 20 minutes of waiting: well within the
+ * hour that a user's key is kept.
+ */
+export const MAX_WAITING_JOBS = 40;
+
+/** Whether to turn new uploads away. Throws when the queue can't be reached. */
+export async function isQueueFull(): Promise<boolean> {
+  return (await withTimeout(getDocQueue().getWaitingCount())) >= MAX_WAITING_JOBS;
+}
+
+/**
  * Convenience enqueue helper. The BullMQ jobId is derived from the `jobs` row
  * PK, so enqueueing the same job twice is a no-op.
  *
  * The payload is validated before the queue is even touched. Unknown properties
  * are stripped, so nothing but the schema's fields can reach Redis.
  *
+ * After a timeout the job may still reach the queue. The worker then finds its row
+ * marked as failed and skips it.
+ *
  * NOTE: the prefix uses a hyphen, not a colon — colons are reserved Redis key
  * delimiters and BullMQ rejects custom jobIds containing them (HTTP 503).
  */
 export async function enqueueExtraction(data: ExtractJobData): Promise<void> {
   const valid = extractJobDataSchema.parse(data);
-  await getDocQueue().add(JOB_NAMES.extract, valid, {
-    jobId: `ingestio-${valid.jobId}`,
-  });
+  await withTimeout(
+    getDocQueue().add(JOB_NAMES.extract, valid, { jobId: `ingestio-${valid.jobId}` }),
+  );
 }

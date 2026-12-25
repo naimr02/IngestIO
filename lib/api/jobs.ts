@@ -4,7 +4,7 @@ import type { JobRow, JobStatusResponse } from '@ingestio/shared';
 export const JOB_COLUMNS = 'id, status, progress, result_json, error, created_at, updated_at';
 
 export function toJobStatusResponse(
-  row: Omit<JobRow, 'user_id' | 'payload_url'>,
+  row: Omit<JobRow, 'user_id' | 'payload_url' | 'file_deleted_at'>,
 ): JobStatusResponse {
   return {
     job_id: row.id,

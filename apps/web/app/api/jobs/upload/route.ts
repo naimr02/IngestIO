@@ -1,26 +1,35 @@
 import { randomUUID } from 'node:crypto';
 import { NextResponse, after } from 'next/server';
 import { getRequestUser } from '@ingestio/lib/api/auth';
-import { assertByokConfigured, deleteApiKey, storeApiKey } from '@ingestio/lib/byok';
+import {
+  BYOK_TTL_SECONDS,
+  assertByokConfigured,
+  deleteApiKey,
+  storeApiKey,
+} from '@ingestio/lib/byok';
+import { STORAGE_BUCKET, deleteJobFiles } from '@ingestio/lib/job-files';
 import { enforceUploadRateLimit } from '@ingestio/lib/rate-limit';
-import { enqueueExtraction, getWebRedis } from '@ingestio/lib/queue/docQueue';
+import { enqueueExtraction, getWebRedis, isQueueFull } from '@ingestio/lib/queue/docQueue';
 import { sanitizeMessage } from '@ingestio/lib/sanitize';
 import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
+import { wakeWorkerForUpload } from '@ingestio/lib/worker-wake';
 import {
   FILE_TOO_LARGE_MESSAGE,
   GEMINI_KEY_HEADER,
   MAX_UPLOAD_BYTES,
+  UNFINISHED_STATUSES,
   geminiApiKeySchema,
 } from '@ingestio/shared';
 import type { UploadJobResponse } from '@ingestio/shared';
+import type { SupabaseClient } from '@supabase/supabase-js';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-const STORAGE_BUCKET = process.env.SUPABASE_STORAGE_BUCKET || 'documents';
 /** The file limit plus room for the multipart boundaries and part headers. */
 const MAX_BODY_BYTES = MAX_UPLOAD_BYTES + 64 * 1024;
-const WAKE_TIMEOUT_MS = 10_000;
+/** Jobs one user may have waiting or running at once. */
+const MAX_UNFINISHED_JOBS = 3;
 
 const errorResponse = (error: string, status: number) => NextResponse.json({ error }, { status });
 
@@ -38,7 +47,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   const supabase = getSupabaseAdmin();
 
   const user = await getRequestUser(supabase, request.headers);
-  if (!user) return errorResponse('unauthorized', 401);
+  if (user instanceof NextResponse) return user;
 
   // Reject what the headers already rule out, before reading the body.
   if (Number(request.headers.get('content-length')) > MAX_BODY_BYTES) {
@@ -63,6 +72,14 @@ export async function POST(request: Request): Promise<NextResponse> {
 
   const rateLimited = await enforceUploadRateLimit(request, user.id);
   if (rateLimited) return rateLimited;
+
+  try {
+    const refusal = await checkCapacity(supabase, user.id);
+    if (refusal) return refusal;
+  } catch (err) {
+    logError('capacity check failed', err);
+    return errorResponse('Uploads are temporarily unavailable. Please try again.', 503);
+  }
 
   let file: File | string | null;
   try {
@@ -92,29 +109,32 @@ export async function POST(request: Request): Promise<NextResponse> {
   // traversal and overwrites).
   const jobId = randomUUID();
   const storagePath = `${user.id}/${jobId}.pdf`;
-  const bucket = supabase.storage.from(STORAGE_BUCKET);
 
-  const { error: uploadError } = await bucket.upload(storagePath, bytes, {
-    contentType: 'application/pdf',
-    upsert: false,
-  });
-  if (uploadError) {
-    logError(`storage upload failed for job ${jobId}`, uploadError);
-    return errorResponse('failed to store file', 500);
-  }
-
-  const removeFile = async () => {
-    const { error } = await bucket.remove([storagePath]);
-    if (error) logError(`could not remove the file of job ${jobId}`, error);
-  };
-
+  // The row comes first, so that every file has a row to find it by. Whatever goes
+  // wrong from here on, the worker's sweep can finish the job and delete the file.
   const { error: insertError } = await supabase
     .from('jobs')
     .insert({ id: jobId, user_id: user.id, status: 'pending', payload_url: storagePath });
   if (insertError) {
     logError(`insert failed for job ${jobId}`, insertError);
-    await removeFile();
     return errorResponse('failed to create job', 500);
+  }
+
+  const failJob = async (message: string) => {
+    const { error } = await supabase
+      .from('jobs')
+      .update({ status: 'failed', error: message })
+      .eq('id', jobId);
+    if (error) logError(`could not mark job ${jobId} as failed`, error);
+  };
+
+  const { error: uploadError } = await supabase.storage
+    .from(STORAGE_BUCKET)
+    .upload(storagePath, bytes, { contentType: 'application/pdf', upsert: false });
+  if (uploadError) {
+    logError(`storage upload failed for job ${jobId}`, uploadError);
+    await failJob('The file could not be stored. Please try again.');
+    return errorResponse('failed to store file', 500);
   }
 
   try {
@@ -128,24 +148,54 @@ export async function POST(request: Request): Promise<NextResponse> {
       mimeType: 'application/pdf',
     });
   } catch (err) {
-    // Fail the row rather than leave the job stuck in `pending` forever.
+    // Fail the row rather than leave the job stuck in `pending`.
     logError(`enqueue failed for job ${jobId}`, err);
-    const { error } = await supabase
-      .from('jobs')
-      .update({ status: 'failed', error: 'The job could not be queued. Please try again.' })
-      .eq('id', jobId);
-    if (error) logError(`could not mark job ${jobId} as failed`, error);
-    await removeFile();
+    await failJob('The job could not be queued. Please try again.');
+    await deleteJobFiles(supabase, STORAGE_BUCKET, [{ jobId, storagePath }]).catch(
+      (deleteError: unknown) => logError(`could not remove the file of job ${jobId}`, deleteError),
+    );
     await deleteApiKey(getWebRedis(), jobId).catch((deleteError: unknown) =>
       logError(`could not delete the key of job ${jobId}, it will expire`, deleteError),
     );
     return errorResponse('failed to enqueue job', 503);
   }
 
-  after(wakeWorker);
+  after(wakeWorkerForUpload);
 
   const body: UploadJobResponse = { job_id: jobId, status: 'pending' };
   return NextResponse.json(body, { status: 202 });
+}
+
+/**
+ * Turn an upload away when too much work is already waiting, before storing any of
+ * it. Uploads sent at the same moment can get past the user limit together, but the
+ * rate limit bounds how many. Throws when either count can't be read.
+ */
+async function checkCapacity(
+  supabase: SupabaseClient,
+  userId: string,
+): Promise<NextResponse | null> {
+  // An older job can't finish, because its key has expired. Don't count it, or a
+  // stranded one would lock the user out until the worker's sweep.
+  const since = new Date(Date.now() - BYOK_TTL_SECONDS * 1000).toISOString();
+  const { data, error } = await supabase
+    .from('jobs')
+    .select('id')
+    .eq('user_id', userId)
+    .in('status', UNFINISHED_STATUSES)
+    .gt('created_at', since)
+    .limit(MAX_UNFINISHED_JOBS);
+  if (error) throw new Error(error.message);
+  if (data.length >= MAX_UNFINISHED_JOBS) {
+    return errorResponse(
+      `You already have ${MAX_UNFINISHED_JOBS} jobs in progress. Wait for one to finish, then try again.`,
+      429,
+    );
+  }
+  if (await isQueueFull()) {
+    return errorResponse('Too many documents are waiting. Please try again in a few minutes.', 503);
+  }
+  return null;
 }
 
 /**
@@ -165,20 +215,4 @@ async function readBody(
     chunks.push(chunk);
   }
   return Buffer.concat(chunks);
-}
-
-/**
- * Render's free tier stops the worker after 15 idle minutes, and only an HTTP
- * request starts it again. That takes about a minute, so a timeout is expected:
- * the request has done its work once Render receives it.
- */
-async function wakeWorker(): Promise<void> {
-  const url = process.env.WORKER_WAKE_URL;
-  if (!url) return;
-  try {
-    await fetch(url, { signal: AbortSignal.timeout(WAKE_TIMEOUT_MS) });
-  } catch (err) {
-    if (err instanceof Error && err.name === 'TimeoutError') return;
-    console.warn(`[upload] worker wake-up failed: ${sanitizeMessage(err)}`);
-  }
 }

@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { AuthRetryableFetchError } from '@supabase/supabase-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BYOK_TTL_SECONDS, byokRedisKey, decryptApiKey } from '@ingestio/lib/byok';
 import { memoryStore } from '@ingestio/lib/rate-limit';
+import { WAKE_COOLDOWN_KEY } from '@ingestio/lib/worker-wake';
 import { GEMINI_KEY_HEADER, MAX_UPLOAD_BYTES } from '@ingestio/shared';
 import { POST } from '../apps/web/app/api/jobs/upload/route';
 import { FakeRedis, FakeSupabase, GEMINI_KEY, PDF, captureConsole, newByokSecret } from './helpers';
 
 const enqueue = vi.hoisted(() => vi.fn());
+const isQueueFull = vi.hoisted(() => vi.fn());
 const afterTasks = vi.hoisted(() => [] as Array<() => Promise<void>>);
 let supabase: FakeSupabase;
 let redis: FakeRedis;
@@ -14,6 +17,7 @@ let redis: FakeRedis;
 vi.mock('@ingestio/lib/supabase/admin', () => ({ getSupabaseAdmin: () => supabase }));
 vi.mock('@ingestio/lib/queue/docQueue', () => ({
   enqueueExtraction: enqueue,
+  isQueueFull,
   getWebRedis: () => redis,
 }));
 vi.mock('next/server', async (importOriginal) => ({
@@ -54,6 +58,7 @@ beforeEach(() => {
   supabase = new FakeSupabase();
   redis = new FakeRedis();
   enqueue.mockReset();
+  isQueueFull.mockReset().mockResolvedValue(false);
   afterTasks.length = 0;
   memoryStore.clear();
   vi.stubEnv('BYOK_ENCRYPTION_KEY', newByokSecret());
@@ -116,6 +121,12 @@ describe('authentication and key', () => {
   it('answers 401 without a valid token', async () => {
     expect((await upload(PDF, { headers: { authorization: '' } })).status).toBe(401);
     expect((await upload(PDF, { headers: { authorization: 'Bearer forged' } })).status).toBe(401);
+    expectNothingStored();
+  });
+
+  it('answers 503, not 401, when the Auth server can’t be reached', async () => {
+    supabase.authError = new AuthRetryableFetchError('fetch failed', 0);
+    expect((await upload()).status).toBe(503);
     expectNothingStored();
   });
 
@@ -206,20 +217,73 @@ describe('file validation', () => {
 });
 
 it('answers 429 for the sixth upload in a minute', async () => {
-  for (let i = 0; i < 5; i++) expect((await upload()).status).toBe(202);
+  for (let i = 0; i < 5; i++) {
+    expect((await upload()).status).toBe(202);
+    for (const row of supabase.rows) row.status = 'completed'; // stay under the job limit
+  }
   const response = await upload();
   expect(response.status).toBe(429);
   expect(Number(response.headers.get('retry-after'))).toBeGreaterThan(0);
 });
 
-describe('failures', () => {
-  it('answers 500 when storage fails', async () => {
-    supabase.fail = (operation) => operation === 'upload';
-    expect((await upload()).status).toBe(500);
+describe('limits on unfinished work', () => {
+  const addUnfinished = (values = {}) => {
+    supabase.addJob({ user_id: userId, status: 'pending', ...values });
+    supabase.addJob({ user_id: userId, status: 'processing', ...values });
+    supabase.addJob({ user_id: userId, status: 'pending', ...values });
+  };
+
+  it('answers 429 for a fourth unfinished job, and stores nothing', async () => {
+    addUnfinished();
+    const response = await upload();
+    expect(response.status).toBe(429);
+    expect(((await response.json()) as { error: string }).error).toContain('3 jobs in progress');
+    expectNothingStored();
+
+    supabase.rows[0]!.status = 'completed';
+    expect((await upload()).status).toBe(202);
+  });
+
+  it('does not count other users’ jobs, or stranded ones', async () => {
+    addUnfinished({ user_id: randomUUID() });
+    addUnfinished({ created_at: new Date(Date.now() - 61 * 60_000).toISOString() });
+    expect((await upload()).status).toBe(202);
+  });
+
+  it('answers 503 while the queue is full, and stores nothing', async () => {
+    isQueueFull.mockResolvedValue(true);
+    expect((await upload()).status).toBe(503);
     expectNothingStored();
   });
 
-  it('removes the PDF when the insert fails', async () => {
+  it.each([
+    ['the database', () => (supabase.fail = (operation) => operation === 'select')],
+    ['Redis', () => isQueueFull.mockRejectedValue(new Error('redis://u:pw@host timed out'))],
+  ])('answers 503 when %s can’t say, and stores nothing', async (_label, arrange) => {
+    arrange();
+    expect((await upload()).status).toBe(503);
+    expectNothingStored();
+    expect(printed()).toContain('capacity check failed');
+    expect(printed()).not.toContain('pw@');
+  });
+});
+
+describe('failures', () => {
+  it('answers 500 when storage fails, and leaves the row for the sweep', async () => {
+    supabase.fail = (operation) => operation === 'upload';
+    expect((await upload()).status).toBe(500);
+    expect(supabase.rows).toMatchObject([
+      {
+        status: 'failed',
+        error: 'The file could not be stored. Please try again.',
+        file_deleted_at: null, // the file may have arrived after all
+      },
+    ]);
+    expect(redis.entries.size).toBe(0);
+    expect(enqueue).not.toHaveBeenCalled();
+  });
+
+  it('stores no PDF when the insert fails', async () => {
     supabase.fail = (operation) => operation === 'insert';
     expect((await upload()).status).toBe(500);
     expect(supabase.files.size).toBe(0);
@@ -260,6 +324,7 @@ describe('worker wake-up', () => {
     expect(fetchMock).not.toHaveBeenCalled(); // only once the response is sent
     await runAfterTasks();
     expect(fetchMock).toHaveBeenCalledExactlyOnceWith('https://worker.test/', expect.anything());
+    expect(redis.entries.has(WAKE_COOLDOWN_KEY)).toBe(true); // so polls don't ping as well
   });
 
   it('does nothing without the variable', async () => {

@@ -8,19 +8,21 @@
  *
  * Failures re-throw so BullMQ applies `backoffStrategy` (lib/queue/docQueue.ts).
  * Once a job has finally failed, `handleFailedJob` marks the row and cleans up.
+ * What an outage prevents here, the sweep (workers/sweeper.ts) does later.
  */
 
 import { UnrecoverableError, Worker, type Job } from 'bullmq';
 import type IORedis from 'ioredis';
 import { deleteApiKey, loadApiKey } from '@ingestio/lib/byok';
-import { PermanentJobError, getUserMessage } from '@ingestio/lib/errors';
+import { JobError, PermanentJobError, getUserMessage } from '@ingestio/lib/errors';
+import { deleteJobFiles } from '@ingestio/lib/job-files';
 import { QUEUES, backoffStrategy, createRedisConnection } from '@ingestio/lib/queue/docQueue';
 import { getSupabaseAdmin } from '@ingestio/lib/supabase/admin';
 import { redactError, sanitizeMessage } from '@ingestio/lib/sanitize';
 import { GeminiExtractionProvider } from '@ingestio/lib/extraction/gemini-provider';
 import type { ExtractionProvider } from '@ingestio/lib/extraction/provider';
 import { MAX_UPLOAD_BYTES, extractJobDataSchema, jobIdSchema } from '@ingestio/shared';
-import type { SupabaseClient } from '@supabase/supabase-js';
+import type { PostgrestError, SupabaseClient } from '@supabase/supabase-js';
 import type { ExtractJobData, JobStatus } from '@ingestio/shared';
 
 /**
@@ -30,9 +32,9 @@ import type { ExtractJobData, JobStatus } from '@ingestio/shared';
  */
 const DRAIN_DELAY_SECONDS = 30;
 
-/** Tries and base delay for the write that marks a job as failed. */
-const MARK_FAILED_TRIES = 3;
-const MARK_FAILED_DELAY_MS = 1_000;
+/** Tries and base delay for the write that ends a job. */
+const FINAL_WRITE_TRIES = 3;
+const FINAL_WRITE_DELAY_MS = 1_000;
 
 // Route stdout through the sanitizer so tokens/keys never reach log drains.
 const log = (msg: unknown) => console.log(sanitizeMessage(msg));
@@ -129,18 +131,28 @@ export async function processDocJob(
     result = await provider.extract({ pdf, apiKey, mimeType });
   } catch (err) {
     // BullMQ persists this error in Redis, so the key must be gone from it.
-    throw redactError(err, [apiKey]);
+    const error = redactError(err, [apiKey]);
+    if (error instanceof JobError && job.attemptsMade + 1 >= error.maxAttempts) {
+      throw new PermanentJobError(error.message, error.userMessage);
+    }
+    throw error;
   }
   await reportProgress(job, supabase, jobId, 50);
 
   // The one write that must not fail quietly: without it the result is lost
-  // while BullMQ reports success. Throwing makes BullMQ retry the job.
-  const { error } = await supabase
-    .from('jobs')
-    .update({ status: 'completed', progress: 100, result_json: result, error: null })
-    .eq('id', jobId);
+  // while BullMQ reports success. Throwing makes BullMQ retry the whole job, which
+  // spends the user's quota again, so retry the write itself first.
+  const error = await writeWithRetries(`failed to save the result of job ${jobId}`, () =>
+    supabase
+      .from('jobs')
+      .update({ status: 'completed', progress: 100, result_json: result, error: null })
+      .eq('id', jobId),
+  );
   if (error) {
-    throw new Error(`failed to save the result of job ${jobId}: ${error.message}`);
+    const message = `failed to save the result of job ${jobId}: ${error.message}`;
+    throw isDataError(error)
+      ? new PermanentJobError(message, 'The extracted result could not be saved.')
+      : new Error(message);
   }
 
   await cleanUp(data, deps);
@@ -183,24 +195,35 @@ export async function handleFailedJob(
   if (data.success) await cleanUp(data.data, deps);
 }
 
-/** Nothing retries this write, and without it the page would poll forever. */
+/** Without this write the page keeps polling until the sweep finds the job. */
 async function markFailed(
   supabase: SupabaseClient,
   jobId: string,
   userMessage: string,
 ): Promise<void> {
-  for (let attempt = 1; ; attempt++) {
-    const { error } = await supabase
+  const error = await writeWithRetries(`could not mark job ${jobId} as failed`, () =>
+    supabase
       .from('jobs')
       .update({ status: 'failed', error: userMessage })
       .eq('id', jobId)
-      .neq('status', 'completed');
-    if (!error) return;
-    if (attempt === MARK_FAILED_TRIES) {
-      logError(`[doc.extract] could not mark job ${jobId} as failed: ${error.message}`);
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, MARK_FAILED_DELAY_MS * attempt));
+      .neq('status', 'completed'),
+  );
+  if (error) logError(`[doc.extract] could not mark job ${jobId} as failed: ${error.message}`);
+}
+
+/** Postgres rejected the values themselves (SQLSTATE class 22), so no retry can help. */
+const isDataError = (error: PostgrestError) => error.code?.startsWith('22') ?? false;
+
+/** Try a write up to 3 times. Returns the last error, or null once it worked. */
+async function writeWithRetries(
+  failure: string,
+  write: () => PromiseLike<{ error: PostgrestError | null }>,
+): Promise<PostgrestError | null> {
+  for (let attempt = 1; ; attempt++) {
+    const { error } = await write();
+    if (!error || attempt === FINAL_WRITE_TRIES || isDataError(error)) return error;
+    warn(`[doc.extract] ${failure}, trying again: ${error.message}`);
+    await new Promise((resolve) => setTimeout(resolve, FINAL_WRITE_DELAY_MS * attempt));
   }
 }
 
@@ -208,15 +231,11 @@ async function markFailed(
 async function cleanUp(data: ExtractJobData, { supabase, redis }: DocWorkerDeps): Promise<void> {
   const { jobId, bucket, storagePath } = data;
   await Promise.all([
-    supabase.storage
-      .from(bucket)
-      .remove([storagePath])
-      .then(({ error }) => {
-        if (error) throw error;
-      })
-      .catch((err: unknown) =>
-        warn(`[doc.extract] could not delete the PDF of job ${jobId}: ${sanitizeMessage(err)}`),
+    deleteJobFiles(supabase, bucket, [{ jobId, storagePath }]).catch((err: unknown) =>
+      warn(
+        `[doc.extract] could not delete the PDF of job ${jobId}, the sweep will: ${sanitizeMessage(err)}`,
       ),
+    ),
     deleteApiKey(redis, jobId).catch((err: unknown) =>
       warn(
         `[doc.extract] could not delete the key of job ${jobId}, it will expire: ${sanitizeMessage(err)}`,

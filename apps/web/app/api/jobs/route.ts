@@ -18,9 +18,7 @@ const MAX_JOBS = 10;
 export async function GET(request: Request): Promise<NextResponse> {
   const supabase = getSupabaseAdmin();
   const userId = await getRequestUserId(supabase, request.headers);
-  if (!userId) {
-    return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
-  }
+  if (userId instanceof NextResponse) return userId;
 
   const { data, error } = await supabase
     .from('jobs')

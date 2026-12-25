@@ -170,5 +170,6 @@ describe.skipIf(!TEST_REDIS_URL)('upload to result, with real BullMQ', () => {
     finish(EXTRACTION);
     await closed;
     expect(supabase.rows[0]?.status).toBe('completed');
+    expect(extract).toHaveBeenCalledOnce();
   });
 });
